@@ -1,0 +1,12 @@
+[package]
+name = "cmapgen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.0", features = ["derive"] }
+dpal = { version = "0.1.0", path = "../dpal" }
+image = "0.25.10"
+palette = "0.7.6"
+ron = "0.12.1"
+serde = { version = "1.0.228", features = ["derive"] }
