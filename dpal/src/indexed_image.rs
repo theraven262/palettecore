@@ -1,5 +1,6 @@
 use crate::color_palette::{Mask, PaletteIndex, RangeId};
 use crate::error::{ImageError, PaletteError};
+use crate::placement::Placement;
 
 /// One pixel of an indexed image; all fields travel together through
 /// every operation
@@ -102,16 +103,34 @@ impl IndexedImage {
         Ok(())
     }
 
-    /// Takes the pixels of `other` wherever `mask` is set
-    pub fn combine(mut self, other: &IndexedImage, mask: &Mask) -> Result<Self, PaletteError> {
+    /// Takes the pixels of `other` wherever `mask` is set; all three must
+    /// have the same dimensions
+    pub fn combine(self, other: &IndexedImage, mask: &Mask) -> Result<Self, PaletteError> {
         self.check_dimensions("combine", other.width, other.height)?;
+        self.combine_at(other, Placement::default(), mask)
+    }
+
+    /// Takes the pixels of `other`, placed on this image, wherever `mask`
+    /// is set and `other` covers the pixel; `mask` must match this image
+    pub fn combine_at(
+        mut self,
+        other: &IndexedImage,
+        placement: Placement,
+        mask: &Mask,
+    ) -> Result<Self, PaletteError> {
         self.check_dimensions("combine", mask.get_width(), mask.get_height())?;
+        let width = self.width;
         self.pixels
             .iter_mut()
-            .zip(&other.pixels)
             .enumerate()
             .filter(|(position, _)| mask.get(*position))
-            .for_each(|(_, (pixel, other_pixel))| *pixel = *other_pixel);
+            .for_each(|(position, pixel)| {
+                if let Some(source) =
+                    placement.locate(position % width, position / width, other.width, other.height)
+                {
+                    *pixel = other.pixels[source];
+                }
+            });
         Ok(self)
     }
 }

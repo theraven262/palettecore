@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 image = "0.25.10"
 palette = "0.7.6"
+png = "0.18.1"
 plotters = { version = "0.3.7", optional = true }
 ron = "0.12.1"
 serde = { version = "1.0.228", features = ["serde_derive"] }

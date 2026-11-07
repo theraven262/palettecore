@@ -15,14 +15,17 @@ mod transform;
 pub use crate::error::{
     ImageError, MappingError, PaletteConstructionError, PaletteError, PaletteRetrievalError,
 };
+pub use crate::geometry::Axis;
 pub use crate::indexed_image::{IndexedImage, Pixel};
+pub use crate::placement::Placement;
 pub use mapping::PaletteMapping;
 pub use mask::{Mask, MaskType};
 pub use range::{
     PaletteIndex, PaletteRange, PaletteRangeName, RangeField, RangeId, RangeSelector, RangeSet,
     StoredRange,
 };
-pub use transform::Transform;
+pub use save::ImageFormat;
+pub use transform::{Amounts, LightnessOp, Transform};
 
 #[derive(Debug, Clone)]
 pub struct Palette {
@@ -145,6 +148,29 @@ impl Palette {
             height,
             vec![self.create_pixel(index, 1f32); width * height],
         ))
+    }
+
+    /// A `width`×`height` image of `range`, each pixel quantised from the
+    /// real lightness `compute(x, y)`
+    pub fn create_lightness_image(
+        &self,
+        width: usize,
+        height: usize,
+        range: RangeId,
+        compute: impl Fn(usize, usize) -> f32,
+    ) -> IndexedImage {
+        let pixels = (0..width * height)
+            .map(|position| {
+                let real_lightness = compute(position % width, position / width);
+                Pixel {
+                    index: self.quantise_in_range(range, real_lightness),
+                    range,
+                    real_lightness,
+                    alpha: 1f32,
+                }
+            })
+            .collect();
+        IndexedImage::create_from_pixels(width, height, pixels)
     }
 
     /// Nearest palette color by Oklab distance; ties go to the lowest index

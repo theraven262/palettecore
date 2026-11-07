@@ -1,5 +1,10 @@
+use image::{GrayImage, Luma};
+use std::path::Path;
+
 use super::RangeId;
+use crate::error::{ImageError, PaletteError};
 use crate::indexed_image::IndexedImage;
+use crate::placement::Placement;
 
 #[derive(Debug, Clone)]
 pub struct Mask {
@@ -17,6 +22,13 @@ pub enum MaskType {
 }
 
 impl Mask {
+    pub fn create_filled(width: usize, height: usize, value: bool) -> Mask {
+        Mask {
+            width,
+            height,
+            inner: vec![value; width * height],
+        }
+    }
     pub(crate) fn get(&self, position: usize) -> bool {
         self.inner[position]
     }
@@ -25,6 +37,68 @@ impl Mask {
     }
     pub fn get_height(&self) -> usize {
         self.height
+    }
+
+    /// This mask placed on a `width`×`height` image; uncovered pixels are unset
+    pub fn place(&self, width: usize, height: usize, placement: Placement) -> Mask {
+        if (width, height, placement) == (self.width, self.height, Placement::default()) {
+            return self.clone();
+        }
+        let inner = (0..width * height)
+            .map(|position| {
+                placement
+                    .locate(position % width, position / width, self.width, self.height)
+                    .is_some_and(|source| self.inner[source])
+            })
+            .collect();
+        Mask {
+            width,
+            height,
+            inner,
+        }
+    }
+
+    pub fn invert(mut self) -> Mask {
+        self.inner.iter_mut().for_each(|value| *value = !*value);
+        self
+    }
+
+    /// Set where both masks are set; `other` is placed on this mask
+    pub fn intersect(self, other: &Mask, placement: Placement) -> Mask {
+        self.merge(other, placement, |a, b| a && b)
+    }
+
+    /// Set where either mask is set; `other` is placed on this mask
+    pub fn unite(self, other: &Mask, placement: Placement) -> Mask {
+        self.merge(other, placement, |a, b| a || b)
+    }
+
+    fn merge(mut self, other: &Mask, placement: Placement, merge: fn(bool, bool) -> bool) -> Mask {
+        let other = other.place(self.width, self.height, placement);
+        self.inner
+            .iter_mut()
+            .zip(&other.inner)
+            .for_each(|(value, other_value)| *value = merge(*value, *other_value));
+        self
+    }
+
+    /// Saves as a grayscale image, set pixels white
+    pub fn save(&self, path: &Path) -> Result<(), PaletteError> {
+        let mut image = GrayImage::new(self.width as u32, self.height as u32);
+        self.inner.iter().enumerate().for_each(|(position, value)| {
+            image.put_pixel(
+                (position % self.width) as u32,
+                (position / self.width) as u32,
+                Luma([if *value { 255 } else { 0 }]),
+            )
+        });
+        image.save(path).map_err(|error| {
+            ImageError::SaveError {
+                path: path.display().to_string(),
+                inner: error.to_string(),
+            }
+            .into()
+        })
     }
 }
 
@@ -42,6 +116,19 @@ impl IndexedImage {
             width: self.width,
             height: self.height,
             inner,
+        }
+    }
+
+    /// Pixels belonging to any of `ranges`
+    pub fn make_range_mask(&self, ranges: &[RangeId]) -> Mask {
+        Mask {
+            width: self.width,
+            height: self.height,
+            inner: self
+                .pixels
+                .iter()
+                .map(|pixel| ranges.contains(&pixel.range))
+                .collect(),
         }
     }
 }

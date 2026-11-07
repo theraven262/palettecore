@@ -363,6 +363,7 @@ dependencies = [
  "image 0.25.10",
  "palette",
  "plotters",
+ "png 0.18.1",
  "ron",
  "serde",
 ]

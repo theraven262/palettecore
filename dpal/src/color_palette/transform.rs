@@ -1,38 +1,131 @@
 use super::{Palette, RangeField, RangeId, RangeSelector};
 use crate::color::{ConvertibleColor, PaletteColor};
+use crate::error::PaletteError;
 use crate::indexed_image::{IndexedImage, Pixel};
+use crate::placement::Placement;
 
-/// Lightness operations: each computes from the pixel's real lightness and
-/// quantises the result into the selected range
+/// Lightness operations on real lightness L (unclamped, about 0..=100)
+/// with amount a
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightnessOp {
+    /// L · (1 − a)
+    Darken,
+    /// L · (1 + a)
+    Brighten,
+    /// L · a
+    Multiply,
+    /// 100 − L, ignoring a
+    Invert,
+}
+
+impl LightnessOp {
+    fn compute_lightness(&self, lightness: f32, amount: f32) -> f32 {
+        match self {
+            LightnessOp::Darken => lightness * (1f32 - amount),
+            LightnessOp::Brighten => lightness * (1f32 + amount),
+            LightnessOp::Multiply => lightness * amount,
+            LightnessOp::Invert => 100f32 - lightness,
+        }
+    }
+}
+
+/// Amount of a lightness operation, constant or per pixel
+#[derive(Debug, Clone)]
+pub enum Amounts {
+    Constant(f32),
+    /// One amount per pixel of the image operated on; None leaves the
+    /// pixel untouched
+    PerPixel {
+        width: usize,
+        height: usize,
+        values: Vec<Option<f32>>,
+    },
+}
+
+impl Amounts {
+    /// Amounts of `scale · L / 100` read from the real lightness of
+    /// `source` placed on a `width`×`height` image
+    pub fn create_from_image(
+        source: &IndexedImage,
+        width: usize,
+        height: usize,
+        placement: Placement,
+        scale: f32,
+    ) -> Self {
+        let values = (0..width * height)
+            .map(|position| {
+                placement
+                    .locate(position % width, position / width, source.width, source.height)
+                    .map(|source_position| {
+                        scale * source.pixels[source_position].real_lightness / 100f32
+                    })
+            })
+            .collect();
+        Amounts::PerPixel {
+            width,
+            height,
+            values,
+        }
+    }
+
+    fn get(&self, position: usize) -> Option<f32> {
+        match self {
+            Amounts::Constant(amount) => Some(*amount),
+            Amounts::PerPixel { values, .. } => values[position],
+        }
+    }
+}
+
+/// Constant lightness operations with a range selector, as used by
+/// colormap generation
 #[derive(Debug, Clone, Copy)]
 pub enum Transform {
     Darken { amount: f32, range: RangeSelector },
+    Brighten { amount: f32, range: RangeSelector },
     Invert { range: RangeSelector },
-}
-
-impl Transform {
-    fn compute_lightness(&self, lightness: f32) -> f32 {
-        match self {
-            Transform::Darken { amount, .. } => lightness * (1f32 - amount),
-            Transform::Invert { .. } => 100f32 - lightness,
-        }
-    }
-
-    fn get_selector(&self) -> RangeSelector {
-        match self {
-            Transform::Darken { range, .. } | Transform::Invert { range } => *range,
-        }
-    }
 }
 
 impl Palette {
     pub fn apply_transform(&self, image: &IndexedImage, transform: Transform) -> IndexedImage {
-        let selector = transform.get_selector();
+        let (op, amount, selector) = match transform {
+            Transform::Darken { amount, range } => (LightnessOp::Darken, amount, range),
+            Transform::Brighten { amount, range } => (LightnessOp::Brighten, amount, range),
+            Transform::Invert { range } => (LightnessOp::Invert, 0f32, range),
+        };
+        self.apply_lightness_unchecked(image, op, &Amounts::Constant(amount), selector)
+    }
+
+    /// Computes each pixel's new real lightness and quantises it into the
+    /// selected range
+    pub fn apply_lightness(
+        &self,
+        image: &IndexedImage,
+        op: LightnessOp,
+        amounts: &Amounts,
+        selector: RangeSelector,
+    ) -> Result<IndexedImage, PaletteError> {
+        if let Amounts::PerPixel { width, height, .. } = amounts {
+            image.check_dimensions("apply_lightness", *width, *height)?;
+        }
+        Ok(self.apply_lightness_unchecked(image, op, amounts, selector))
+    }
+
+    fn apply_lightness_unchecked(
+        &self,
+        image: &IndexedImage,
+        op: LightnessOp,
+        amounts: &Amounts,
+        selector: RangeSelector,
+    ) -> IndexedImage {
         let pixels = image
             .pixels
             .iter()
-            .map(|pixel| {
-                let real_lightness = transform.compute_lightness(pixel.real_lightness);
+            .enumerate()
+            .map(|(position, pixel)| {
+                let Some(amount) = amounts.get(position) else {
+                    return *pixel;
+                };
+                let real_lightness = op.compute_lightness(pixel.real_lightness, amount);
                 let range = self.resolve_target_range(pixel.range, selector);
                 Pixel {
                     index: self.quantise_in_range(range, real_lightness),
@@ -56,7 +149,8 @@ impl Palette {
         }
     }
 
-    pub fn brighten(self, amount: f32) -> Self {
+    /// Raises every palette color's perceived lightness by `amount · 100`
+    pub fn lighten(self, amount: f32) -> Self {
         let colors = self
             .colors
             .iter()
@@ -69,7 +163,8 @@ impl Palette {
         self.replace_colors(colors)
     }
 
-    pub fn apply_contrast(self, amount: f32) -> Self {
+    /// Scales every palette color's perceived lightness by `1 + amount`
+    pub fn brighten(self, amount: f32) -> Self {
         let colors = self
             .colors
             .iter()
