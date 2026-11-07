@@ -1,4 +1,8 @@
-use std::{path::PathBuf, thread};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+};
 
 use clap::Parser;
 use dpal::{
@@ -28,48 +32,85 @@ struct Args {
     target_directory: String,
 }
 
-fn main() -> Result<(), PaletteError> {
+fn convert_image(
+    image_palette: &Palette,
+    source_palette: &Palette,
+    image_path: &Path,
+    target_directory: &Path,
+) -> Result<(), PaletteError> {
+    let mut target_path = target_directory.join(image_path.file_name().unwrap_or_default());
+    target_path.set_extension("png");
+    source_palette.save_image(
+        &image_palette.quantise_image(&LoadedImage::load(image_path)?),
+        &target_path,
+    )
+}
+
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args = Args::parse();
     let target_palette = Palette::new(
-        LoadedImage::from(PathBuf::from(args.target_palette_path)),
-        args.target_definition_path.into(),
-    )?;
-    let mut source_palette = Palette::new(
-        LoadedImage::from(PathBuf::from(args.palette_path.clone())),
-        args.definition_path.clone().into(),
+        LoadedImage::load(&PathBuf::from(args.target_palette_path))?,
+        &PathBuf::from(args.target_definition_path),
     )?;
     let image_palette = Palette::new(
-        LoadedImage::from(PathBuf::from(args.palette_path)),
-        args.definition_path.into(),
+        LoadedImage::load(&PathBuf::from(args.palette_path))?,
+        &PathBuf::from(args.definition_path),
     )?;
-    source_palette.contrast(args.contrast);
-    //target_palette.draw_comparison(&source_palette, args.vis_target_path.into());
+    let mapping = PaletteMapping::load_between(
+        &PathBuf::from(args.mapping_path),
+        image_palette.get_range_set(),
+        target_palette.get_range_set(),
+    )?;
+    let source_palette = image_palette
+        .clone()
+        .apply_contrast(args.contrast)
+        .transform_into(&mapping, &target_palette)?;
 
-    let mapping = PaletteMapping::new(PathBuf::from(args.mapping_path));
-    source_palette = source_palette.transform_into(mapping, target_palette)?;
-
-    source_palette.save_self(PathBuf::from(args.target_path));
+    source_palette.save_self(&PathBuf::from(args.target_path))?;
 
     let image_directory = PathBuf::from(args.image_directory);
     let target_directory = PathBuf::from(args.target_directory);
+    let image_paths: Vec<PathBuf> = std::fs::read_dir(&image_directory)
+        .map_err(|error| format!("cannot read {}: {error}", image_directory.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_file())
+        .collect();
 
-    thread::scope(|s| {
-        for image_file in std::fs::read_dir(image_directory).unwrap() {
-            if image_file.as_ref().unwrap().path().is_file() {
-                s.spawn(|| {
-                    let image_file = image_file.unwrap();
-                    println!("Converting {}", image_file.file_name().to_str().unwrap());
-                    let mut filepath = target_directory.clone();
-                    filepath.push(image_file.file_name());
-                    filepath.set_extension("png");
-                    source_palette.save_image(
-                        &image_palette.quantise_image(LoadedImage::from(image_file.path())),
-                        filepath,
-                    );
-                });
-            }
-        }
+    let failures = thread::scope(|s| {
+        let handles: Vec<_> = image_paths
+            .iter()
+            .map(|image_path| {
+                let (image_palette, source_palette) = (&image_palette, &source_palette);
+                let target_directory = &target_directory;
+                s.spawn(move || {
+                    println!("Converting {}", image_path.display());
+                    convert_image(image_palette, source_palette, image_path, target_directory)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(&image_paths)
+            .map(|(handle, image_path)| match handle.join() {
+                Ok(Ok(())) => false,
+                Ok(Err(error)) => {
+                    eprintln!("error: {error}");
+                    true
+                }
+                Err(_) => {
+                    eprintln!("error: converting {} panicked", image_path.display());
+                    true
+                }
+            })
+            .filter(|failed| *failed)
+            .count()
     });
 
-    Ok(())
+    match failures {
+        0 => Ok(ExitCode::SUCCESS),
+        _ => {
+            eprintln!("{failures} of {} images failed", image_paths.len());
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
