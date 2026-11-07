@@ -6,3 +6,5 @@ edition = "2024"
 [dependencies]
 clap = { version = "4.6.5", features = ["derive"] }
 dpal = { version = "0.1.0", path = "../dpal" }
+ron = "0.12.1"
+serde = { version = "1.0.228", features = ["derive"] }

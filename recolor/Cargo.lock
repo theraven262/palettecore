@@ -342,6 +342,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "palette",
+ "png",
  "ron",
  "serde",
 ]
@@ -1061,6 +1062,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "dpal",
+ "ron",
+ "serde",
 ]
 
 [[package]]
