@@ -1,9 +1,13 @@
 use clap::Parser;
 use dpal::{
-    LoadedImage, color_palette::{Palette, PaletteError, PaletteMapping},
+    LoadedImage,
+    color_palette::{Palette, PaletteError, PaletteMapping},
 };
-use std::{path::PathBuf, thread};
-
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+};
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Palette Range Swapper")]
@@ -20,36 +24,69 @@ struct Args {
     source_path: String,
 }
 
-fn main() -> Result<(), PaletteError> {
+fn recolor_image(
+    palette: &Palette,
+    mapping: &PaletteMapping,
+    image_path: &Path,
+    target_directory: &Path,
+) -> Result<(), PaletteError> {
+    let mut target_path = target_directory.join(image_path.file_name().unwrap_or_default());
+    target_path.set_extension("png");
+    let image = palette.quantise_image(&LoadedImage::load(image_path)?);
+    palette.save_image(&palette.remap_image(&image, mapping), &target_path)
+}
 
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let source_path = PathBuf::from(args.source_path);
     let target_path = PathBuf::from(args.target_path);
     let palette = Palette::new(
-        LoadedImage::from(PathBuf::from(args.palette_path)),
-        PathBuf::from(args.definition_path),
+        LoadedImage::load(&PathBuf::from(args.palette_path))?,
+        &PathBuf::from(args.definition_path),
     )?;
-    let remap_path = PathBuf::from(args.remap_path);
+    let mapping = PaletteMapping::load_within(&PathBuf::from(args.remap_path), palette.get_range_set())?;
 
-    thread::scope(|s| {
-        for image_file in std::fs::read_dir(source_path).unwrap() {
-            if image_file.as_ref().unwrap().path().is_file() {
-                s.spawn(|| {
-                    let image_file = image_file.unwrap();
-                    println!("Converting {}", image_file.file_name().to_str().unwrap());
-                    let mut filepath = target_path.clone();
-                    filepath.push(image_file.file_name());
-                    filepath.set_extension("png");
-                    let mut image= palette.quantise_image(LoadedImage::from(image_file.path()));
-                    palette.remap_image(&mut image, PaletteMapping::new(remap_path.clone()));
-                    palette.save_image(
-                        &image,
-                        filepath,
-                    );
-                });
-            }
-        }
+    let image_paths: Vec<PathBuf> = std::fs::read_dir(&source_path)
+        .map_err(|error| format!("cannot read {}: {error}", source_path.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_file())
+        .collect();
+
+    let failures = thread::scope(|s| {
+        let handles: Vec<_> = image_paths
+            .iter()
+            .map(|image_path| {
+                let (palette, mapping, target_path) = (&palette, &mapping, &target_path);
+                s.spawn(move || {
+                    println!("Converting {}", image_path.display());
+                    recolor_image(palette, mapping, image_path, target_path)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(&image_paths)
+            .map(|(handle, image_path)| match handle.join() {
+                Ok(Ok(())) => false,
+                Ok(Err(error)) => {
+                    eprintln!("error: {error}");
+                    true
+                }
+                Err(_) => {
+                    eprintln!("error: converting {} panicked", image_path.display());
+                    true
+                }
+            })
+            .filter(|failed| *failed)
+            .count()
     });
-    Ok(())
+
+    match failures {
+        0 => Ok(ExitCode::SUCCESS),
+        _ => {
+            eprintln!("{failures} of {} images failed", image_paths.len());
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
