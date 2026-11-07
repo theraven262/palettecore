@@ -1,138 +1,86 @@
-use super::{Palette, PaletteRangeName, RangeField, RangeSelector};
+use super::{Palette, RangeField, RangeId, RangeSelector};
 use crate::color::{ConvertibleColor, PaletteColor};
-use crate::error::PaletteRetrievalError;
-use crate::indexed_image::IndexedImage;
+use crate::indexed_image::{IndexedImage, Pixel};
 
+/// Lightness operations: each computes from the pixel's real lightness and
+/// quantises the result into the selected range
+#[derive(Debug, Clone, Copy)]
 pub enum Transform {
     Darken { amount: f32, range: RangeSelector },
-    Invert { range: RangeSelector }, /*RemapByL { range: PaletteRangeName },*/
+    Invert { range: RangeSelector },
 }
 
-impl Palette {
-    pub fn apply_transform(
-        &self,
-        image: &mut IndexedImage,
-        transform: Transform,
-    ) -> Result<IndexedImage, PaletteRetrievalError> {
-        match transform {
-            Transform::Darken { amount, range } => match range {
-                RangeSelector::Own => self.darken_image(image, amount),
-                RangeSelector::Named { range } => {
-                    self.darken_image_in_range(image, amount, range, None)
-                }
-                RangeSelector::NamedOverride {
-                    selector_field,
-                    fallback_range,
-                } => self.darken_image_in_range(image, amount, fallback_range, Some(selector_field)),
-            },
-            Transform::Invert { range } => match range {
-                RangeSelector::Own => self.invert_image(image),
-                RangeSelector::Named { range } => self.invert_image_in_range(image, range, None),
-                RangeSelector::NamedOverride {
-                    selector_field,
-                    fallback_range,
-                } => self.invert_image_in_range(image, fallback_range, Some(selector_field)),
-            },
+impl Transform {
+    fn compute_lightness(&self, lightness: f32) -> f32 {
+        match self {
+            Transform::Darken { amount, .. } => lightness * (1f32 - amount),
+            Transform::Invert { .. } => 100f32 - lightness,
         }
     }
 
-    fn darken_image(
-        &self,
-        image: &mut IndexedImage,
-        amount: f32,
-    ) -> Result<IndexedImage, PaletteRetrievalError> {
-        image
+    fn get_selector(&self) -> RangeSelector {
+        match self {
+            Transform::Darken { range, .. } | Transform::Invert { range } => *range,
+        }
+    }
+}
+
+impl Palette {
+    pub fn apply_transform(&self, image: &IndexedImage, transform: Transform) -> IndexedImage {
+        let selector = transform.get_selector();
+        let pixels = image
+            .pixels
+            .iter()
+            .map(|pixel| {
+                let real_lightness = transform.compute_lightness(pixel.real_lightness);
+                let range = self.resolve_target_range(pixel.range, selector);
+                Pixel {
+                    index: self.quantise_in_range(range, real_lightness),
+                    range,
+                    real_lightness,
+                    alpha: pixel.alpha,
+                }
+            })
+            .collect();
+        IndexedImage::create_from_pixels(image.width, image.height, pixels)
+    }
+
+    fn resolve_target_range(&self, own: RangeId, selector: RangeSelector) -> RangeId {
+        match selector {
+            RangeSelector::Own => own,
+            RangeSelector::Named { range } => range,
+            RangeSelector::NamedOverride {
+                selector_field: RangeField::DarkRange,
+                fallback_range,
+            } => self.ranges.get_dark_range(own).unwrap_or(fallback_range),
+        }
+    }
+
+    pub fn brighten(self, amount: f32) -> Self {
+        let colors = self
             .colors
-            .iter_mut()
-            .enumerate()
-            .try_for_each(|(position, index)| {
-                let mut color = self.get_color_of_index(index)?;
-                color.darken(amount);
-                image.real_colors[position] = color;
-                let range = self.get_range_of_index(&index)?;
-                *index = self.quantise_in_range(range, color)?;
-                Ok::<(), PaletteRetrievalError>(())
-            })?;
-        Ok(image.clone())
+            .iter()
+            .map(|color| {
+                let mut actual_color = ConvertibleColor::from(*color);
+                actual_color.lighten_fixed(amount);
+                PaletteColor::from(actual_color)
+            })
+            .collect();
+        self.replace_colors(colors)
     }
 
-    fn darken_image_in_range(
-        &self,
-        image: &mut IndexedImage,
-        amount: f32,
-        range: PaletteRangeName,
-        field: Option<RangeField>,
-    ) -> Result<IndexedImage, PaletteRetrievalError> {
-        image
+    pub fn apply_contrast(self, amount: f32) -> Self {
+        let colors = self
             .colors
-            .iter_mut()
-            .enumerate()
-            .try_for_each(|(position, index)| {
-                let mut color = self.get_color_of_index(&index)?;
-                color.darken(amount);
-                image.real_colors[position] = color;
-                let target_range = self.resolve_target_range(index, &range, field)?;
-                *index = self.quantise_in_range(target_range, color)?;
-                Ok::<(), PaletteRetrievalError>(())
-            })?;
-        Ok(image.clone())
-    }
-
-    fn invert_image(
-        &self,
-        image: &mut IndexedImage,
-    ) -> Result<IndexedImage, PaletteRetrievalError> {
-        image
-            .colors
-            .iter_mut()
-            .enumerate()
-            .try_for_each(|(position, index)| {
-                let mut color = self.get_color_of_index(index)?;
-                color.invert();
-                image.real_colors[position] = color;
-                let range = self.get_range_of_index(&index)?;
-                *index = self.quantise_in_range(range, color)?;
-                Ok::<(), PaletteRetrievalError>(())
-            })?;
-        Ok(image.clone())
-    }
-
-    fn invert_image_in_range(
-        &self,
-        image: &mut IndexedImage,
-        range: PaletteRangeName,
-        field: Option<RangeField>,
-    ) -> Result<IndexedImage, PaletteRetrievalError> {
-        image
-            .colors
-            .iter_mut()
-            .enumerate()
-            .try_for_each(|(position, index)| {
-                let mut color = self.get_color_of_index(index)?;
-                color.invert();
-                image.real_colors[position] = color;
-                let target_range = self.resolve_target_range(index, &range, field)?;
-                *index = self.quantise_in_range(target_range, color)?;
-                Ok::<(), PaletteRetrievalError>(())
-            })?;
-        Ok(image.clone())
-    }
-
-    pub fn brighten(&mut self, amount: f32) {
-        self.colors.iter_mut().for_each(|(_, color)| {
-            let mut actual_color: ConvertibleColor = (*color).into();
-            actual_color.lighten_fixed(amount);
-            *color = actual_color.into();
-        });
-    }
-
-    pub fn contrast(&mut self, amount: f32) {
-        self.colors
-            .iter_mut()
-            .for_each(|(_, color)| {
-                let mut conv_color = ConvertibleColor::from(*color);
-                conv_color.set_perceived_lightness(conv_color.get_perceived_lightness() * (1.0 + amount));
-                *color = PaletteColor::from(conv_color)
-            });
+            .iter()
+            .map(|color| {
+                let mut actual_color = ConvertibleColor::from(*color);
+                actual_color.set_perceived_lightness(
+                    actual_color.get_perceived_lightness() * (1.0 + amount),
+                );
+                PaletteColor::from(actual_color)
+            })
+            .collect();
+        self.replace_colors(colors)
     }
 }

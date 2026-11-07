@@ -1,8 +1,5 @@
 use palette::color_difference::EuclideanDistance;
-use std::collections::HashMap;
-use std::fs;
-use std::ops::Sub;
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::LoadedImage;
 use crate::color::{ConvertibleColor, PaletteColor};
@@ -15,133 +12,179 @@ mod range;
 mod save;
 mod transform;
 
-pub use crate::error::{PaletteConstructionError, PaletteError, PaletteRetrievalError};
-pub use crate::indexed_image::{Elements, IndexedImage};
+pub use crate::error::{
+    ImageError, MappingError, PaletteConstructionError, PaletteError, PaletteRetrievalError,
+};
+pub use crate::indexed_image::{IndexedImage, Pixel};
 pub use mapping::PaletteMapping;
 pub use mask::{Mask, MaskType};
-pub use range::{PaletteIndex, PaletteRange, PaletteRangeName, RangeField, RangeSelector, StoredRange};
+pub use range::{
+    PaletteIndex, PaletteRange, PaletteRangeName, RangeField, RangeId, RangeSelector, RangeSet,
+    StoredRange,
+};
 pub use transform::Transform;
 
+#[derive(Debug, Clone)]
 pub struct Palette {
-    colors: HashMap<PaletteIndex, PaletteColor>,
-    ranges: HashMap<PaletteRangeName, PaletteRange>,
+    colors: Vec<PaletteColor>,
+    /// Perceived lightness of each color
+    lightness: Vec<f32>,
+    /// Member colors of each range, ordered by perceived lightness
+    members_by_lightness: Vec<Vec<(f32, PaletteIndex)>>,
+    ranges: RangeSet,
     image_width: u32,
     image_height: u32,
 }
 
 impl Palette {
-    pub fn new(
-        image: LoadedImage,
-        definition_path: PathBuf,
-    ) -> Result<Self, PaletteConstructionError> {
-        let mut palette_colors: HashMap<PaletteIndex, PaletteColor> = HashMap::new();
-        let _ = image.image.pixels().enumerate().for_each(|(index, color)| {
-            palette_colors.insert(index.into(), ConvertibleColor::from(*color).into());
-        });
+    pub fn new(image: LoadedImage, definition_path: &Path) -> Result<Self, PaletteError> {
+        let colors: Vec<PaletteColor> = image
+            .image
+            .pixels()
+            .map(|color| ConvertibleColor::from(*color).into())
+            .collect();
+        let ranges = RangeSet::load(definition_path, colors.len())?;
+        Ok(Palette::create_from_colors(
+            colors,
+            ranges,
+            image.image.width(),
+            image.image.height(),
+        ))
+    }
 
-        let ranges_source: Vec<StoredRange> = ron::from_str(&fs::read_to_string(definition_path)?)?;
-        let mut ranges: HashMap<PaletteRangeName, PaletteRange> = HashMap::new();
+    fn create_from_colors(
+        colors: Vec<PaletteColor>,
+        ranges: RangeSet,
+        image_width: u32,
+        image_height: u32,
+    ) -> Self {
+        let lightness: Vec<f32> = colors
+            .iter()
+            .map(|color| ConvertibleColor::from(*color).get_perceived_lightness())
+            .collect();
+        let members_by_lightness = ranges
+            .get_range_ids()
+            .map(|range| {
+                let mut members: Vec<(f32, PaletteIndex)> = ranges
+                    .get_member_colors(range)
+                    .iter()
+                    .map(|index| (lightness[index.get_position()], *index))
+                    .collect();
+                members.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                members
+            })
+            .collect();
+        Palette {
+            colors,
+            lightness,
+            members_by_lightness,
+            ranges,
+            image_width,
+            image_height,
+        }
+    }
 
-        ranges_source.iter().for_each(|stored_range| {
-            ranges.insert(
-                stored_range.name.clone().into(),
-                PaletteRange::from(stored_range),
-            );
-            ()
-        });
-        Ok(Palette {
-            colors: palette_colors,
-            ranges: ranges,
-            image_width: image.image.width(),
-            image_height: image.image.height(),
-        })
+    /// Rebuilds the lightness caches for new colors under the same ranges
+    fn replace_colors(self, colors: Vec<PaletteColor>) -> Self {
+        Palette::create_from_colors(colors, self.ranges, self.image_width, self.image_height)
     }
 
     pub fn len(&self) -> usize {
         self.colors.len()
     }
 
-    pub fn create_own_indexed_image(&self) -> IndexedImage {
-        let colors = self.generate_index_vec(self.len(), Elements::Ascending);
-        let real_colors: Vec<ConvertibleColor> = self
-            .generate_index_vec(self.len(), Elements::Ascending)
-            .iter()
-            .map(|index| self.get_color_of_index(index).unwrap())
-            .collect();
-        let mut image = IndexedImage::new(self.image_width as usize, self.image_height as usize);
-        image.fill(colors);
-        image.fill_real(real_colors);
-        image
+    pub fn get_range_set(&self) -> &RangeSet {
+        &self.ranges
     }
 
-    fn generate_index_vec(&self, length: usize, content: Elements) -> Vec<PaletteIndex> {
-        match content {
-            Elements::Ascending => (0..length).map(|e| PaletteIndex::from(e)).collect(),
-            Elements::Descending => (length..0).map(|e| PaletteIndex::from(e)).collect(),
-            Elements::Constant { value } => (0..length)
-                .map(|_| PaletteIndex::from(value.clone()))
-                .collect(),
-        }
+    pub fn get_range_id(&self, name: &PaletteRangeName) -> Result<RangeId, PaletteError> {
+        Ok(self.ranges.get_range_id(name)?)
     }
 
-    fn get_color_of_index(
+    pub(crate) fn get_color_of_index(
         &self,
         index: &PaletteIndex,
     ) -> Result<ConvertibleColor, PaletteRetrievalError> {
-        Ok(self
-            .colors
-            .get(index)
-            .copied()
-            .ok_or(PaletteRetrievalError::Color {
-                index: index.clone(),
-            })?
-            .into())
+        self.colors
+            .get(index.get_position())
+            .map(|color| ConvertibleColor::from(*color))
+            .ok_or(PaletteRetrievalError::Color { index: *index })
     }
 
+    /// A fresh pixel showing `index`, belonging to its core range
+    pub(crate) fn create_pixel(&self, index: PaletteIndex, alpha: f32) -> Pixel {
+        Pixel {
+            index,
+            range: self.ranges.get_core_range(index),
+            real_lightness: self.lightness[index.get_position()],
+            alpha,
+        }
+    }
+
+    /// The palette's own colors laid out like the palette image
+    pub fn create_own_indexed_image(&self) -> IndexedImage {
+        let pixels = (0..self.len())
+            .map(|position| self.create_pixel(PaletteIndex::from(position), 1f32))
+            .collect();
+        IndexedImage::create_from_pixels(
+            self.image_width as usize,
+            self.image_height as usize,
+            pixels,
+        )
+    }
+
+    pub fn create_filled_image(
+        &self,
+        width: usize,
+        height: usize,
+        index: PaletteIndex,
+    ) -> Result<IndexedImage, PaletteError> {
+        self.get_color_of_index(&index)?;
+        Ok(IndexedImage::create_from_pixels(
+            width,
+            height,
+            vec![self.create_pixel(index, 1f32); width * height],
+        ))
+    }
+
+    /// Nearest palette color by Oklab distance; ties go to the lowest index
     pub fn quantise(&self, color: ConvertibleColor) -> PaletteIndex {
+        let distance = |candidate: &PaletteColor| candidate.inner.distance(color.inner.color);
         self.colors
             .iter()
-            .min_by(|(_, x), (_, y)| {
-                x.inner
-                    .distance(color.inner.color)
-                    .partial_cmp(&y.inner.distance(color.inner.color))
-                    .unwrap()
-            })
-            .unwrap()
-            .clone()
-            .0
-            .clone()
+            .enumerate()
+            .min_by(|(_, x), (_, y)| distance(x).total_cmp(&distance(y)))
+            .map(|(position, _)| PaletteIndex::from(position))
+            .expect("palette has no colors")
     }
 
-    pub fn quantise_in_range(
-        &self,
-        range_name: &PaletteRangeName,
-        color: ConvertibleColor,
-    ) -> Result<PaletteIndex, PaletteRetrievalError> {
-        let target = color.get_perceived_lightness();
-        Ok(self
-            .get_colors_in_range(range_name)?
-            .iter()
-            .min_by(|(_, x), (_, y)| {
-                x.get_perceived_lightness()
-                    .sub(target)
-                    .abs()
-                    .partial_cmp(&y.get_perceived_lightness().sub(target).abs())
-                    .unwrap()
-            })
-            .unwrap()
-            .clone()
-            .0)
+    /// Member of `range` nearest in perceived lightness; ties go to the darker
+    pub fn quantise_in_range(&self, range: RangeId, lightness: f32) -> PaletteIndex {
+        let members = &self.members_by_lightness[range.get_position()];
+        let after = members.partition_point(|(member, _)| *member < lightness);
+        let distance = |position: &usize| (members[*position].0 - lightness).abs();
+        [after.checked_sub(1), (after < members.len()).then_some(after)]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .map(|position| members[position].1)
+            .expect("validated ranges are never empty")
     }
 
-    pub fn quantise_image(&self, image: LoadedImage) -> IndexedImage {
-        let mut result =
-            IndexedImage::new(image.image.width() as usize, image.image.height() as usize);
-        image.image.pixels().enumerate().for_each(|(index, color)| {
-            let okcolor = ConvertibleColor::from(*color);
-            result.colors[index] = self.quantise(okcolor);
-            result.alpha[index] = okcolor.inner.alpha;
-        });
-        result
+    /// Indexes an image by nearest color; each pixel keeps the source
+    /// lightness as its real lightness
+    pub fn quantise_image(&self, image: &LoadedImage) -> IndexedImage {
+        let pixels = image
+            .image
+            .pixels()
+            .map(|color| {
+                let okcolor = ConvertibleColor::from(*color);
+                Pixel {
+                    real_lightness: okcolor.get_perceived_lightness(),
+                    ..self.create_pixel(self.quantise(okcolor), okcolor.inner.alpha)
+                }
+            })
+            .collect();
+        IndexedImage::create_from_pixels(image.get_width(), image.get_height(), pixels)
     }
 }

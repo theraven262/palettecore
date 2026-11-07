@@ -1,64 +1,117 @@
-use crate::color::ConvertibleColor;
-use crate::color_palette::{Mask, PaletteIndex};
+use crate::color_palette::{Mask, PaletteIndex, RangeId};
+use crate::error::{ImageError, PaletteError};
+
+/// One pixel of an indexed image; all fields travel together through
+/// every operation
+#[derive(Debug, Clone, Copy)]
+pub struct Pixel {
+    pub(crate) index: PaletteIndex,
+    /// Range the pixel belongs to: set when the pixel is created and changed
+    /// only by remaps and transforms targeting another range
+    pub(crate) range: RangeId,
+    /// Perceived lightness the last color-producing operation aimed for,
+    /// before quantisation; lightness operations and masks read this
+    pub(crate) real_lightness: f32,
+    pub(crate) alpha: f32,
+}
+
+impl Pixel {
+    pub fn get_index(&self) -> PaletteIndex {
+        self.index
+    }
+    pub fn get_range(&self) -> RangeId {
+        self.range
+    }
+    pub fn get_real_lightness(&self) -> f32 {
+        self.real_lightness
+    }
+    pub fn get_alpha(&self) -> f32 {
+        self.alpha
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct IndexedImage {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) colors: Vec<PaletteIndex>,
-    pub(crate) real_colors: Vec<ConvertibleColor>,
-    pub(crate) alpha: Vec<f32>,
-}
-
-pub enum Elements {
-    Ascending,
-    Descending,
-    Constant { value: PaletteIndex },
+    pub(crate) pixels: Vec<Pixel>,
 }
 
 impl IndexedImage {
-    pub fn new(width: usize, height: usize) -> Self {
+    pub(crate) fn create_from_pixels(width: usize, height: usize, pixels: Vec<Pixel>) -> Self {
+        debug_assert_eq!(width * height, pixels.len());
         IndexedImage {
             width,
             height,
-            colors: vec![PaletteIndex::default(); width * height],
-            real_colors: vec![ConvertibleColor::default(); width * height],
-            alpha: vec![1.0f32; width * height],
+            pixels,
         }
     }
-    pub(crate) fn fill(&mut self, colors: Vec<PaletteIndex>) {
-        self.colors = colors;
+
+    pub fn get_width(&self) -> usize {
+        self.width
     }
-    pub(crate) fn fill_real(&mut self, colors: Vec<ConvertibleColor>) {
-        self.real_colors = colors;
+
+    pub fn get_height(&self) -> usize {
+        self.height
     }
-    pub fn get_colors(&self) -> Vec<PaletteIndex> {
-        self.colors.clone()
+
+    pub fn get_pixels(&self) -> &[Pixel] {
+        &self.pixels
     }
-    pub fn get_real_colors(&self) -> Vec<ConvertibleColor> {
-        self.real_colors.clone()
+
+    pub fn get_indices(&self) -> Vec<PaletteIndex> {
+        self.pixels.iter().map(|pixel| pixel.index).collect()
     }
-    pub fn get_width(&self) -> &usize {
-        &self.width
+
+    pub(crate) fn check_dimensions(
+        &self,
+        operation: &'static str,
+        width: usize,
+        height: usize,
+    ) -> Result<(), PaletteError> {
+        match (self.width, self.height) == (width, height) {
+            true => Ok(()),
+            false => Err(ImageError::DimensionMismatch {
+                operation,
+                expected: (self.width, self.height),
+                found: (width, height),
+            }
+            .into()),
+        }
     }
-    pub fn get_height(&self) -> &usize {
-        &self.height
+
+    /// Copies all pixels of `row` into row `rownum`; `row` must hold exactly
+    /// as many pixels as this image is wide, whatever its own shape
+    pub fn blit_row(&mut self, rownum: usize, row: &IndexedImage) -> Result<(), PaletteError> {
+        if rownum >= self.height {
+            return Err(ImageError::RowOutOfBounds {
+                row: rownum,
+                height: self.height,
+            }
+            .into());
+        }
+        if row.pixels.len() != self.width {
+            return Err(ImageError::DimensionMismatch {
+                operation: "blit_row",
+                expected: (self.width, 1),
+                found: (row.width, row.height),
+            }
+            .into());
+        }
+        self.pixels[rownum * self.width..(rownum + 1) * self.width].copy_from_slice(&row.pixels);
+        Ok(())
     }
-    pub fn blit_row(&mut self, rownum: usize, row: Vec<PaletteIndex>) {
-        (rownum * self.width..(rownum + 1usize) * self.width)
-            .into_iter()
-            .enumerate()
-            .for_each(|(spos, tpos)| self.colors[tpos] = row[spos].clone())
-    }
-    pub fn combine(mut self, other: IndexedImage, mask: Mask) -> Self {
-        let other_colors = other.get_colors();
-        self.colors
+
+    /// Takes the pixels of `other` wherever `mask` is set
+    pub fn combine(mut self, other: &IndexedImage, mask: &Mask) -> Result<Self, PaletteError> {
+        self.check_dimensions("combine", other.width, other.height)?;
+        self.check_dimensions("combine", mask.get_width(), mask.get_height())?;
+        self.pixels
             .iter_mut()
+            .zip(&other.pixels)
             .enumerate()
-            .for_each(|(position, index)| match mask.get(position) {
-                true => *index = other_colors[position].clone(),
-                false => (),
-            });
-        self
+            .filter(|(position, _)| mask.get(*position))
+            .for_each(|(_, (pixel, other_pixel))| *pixel = *other_pixel);
+        Ok(self)
     }
 }

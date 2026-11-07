@@ -1,5 +1,4 @@
-use super::{Palette, PaletteRangeName};
-use crate::error::PaletteRetrievalError;
+use super::RangeId;
 use crate::indexed_image::IndexedImage;
 
 #[derive(Debug, Clone)]
@@ -9,56 +8,40 @@ pub struct Mask {
     pub(crate) inner: Vec<bool>,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum MaskType {
+    /// Pixels whose real lightness is below `lightness` (0..=1)
     Step { lightness: f32 },
-    Range { range: PaletteRangeName },
-}
-
-impl From<&IndexedImage> for Mask {
-    fn from(value: &IndexedImage) -> Self {
-        Mask {
-            width: *value.get_width(),
-            height: *value.get_height(),
-            inner: vec![false; *value.get_width() * *value.get_height()],
-        }
-    }
+    /// Pixels belonging to `range`
+    Range { range: RangeId },
 }
 
 impl Mask {
-    pub(crate) fn get(&self, value: usize) -> bool {
-        self.inner[value]
+    pub(crate) fn get(&self, position: usize) -> bool {
+        self.inner[position]
+    }
+    pub fn get_width(&self) -> usize {
+        self.width
+    }
+    pub fn get_height(&self) -> usize {
+        self.height
     }
 }
 
-impl Palette {
-    pub fn make_mask(
-        &self,
-        image: &IndexedImage,
-        mask_type: MaskType,
-    ) -> Result<Mask, PaletteRetrievalError> {
-        let mut mask = Mask::from(image);
-        match mask_type {
-            MaskType::Step { lightness } => image
-                .get_real_colors()
-                .iter()
-                .enumerate()
-                .try_for_each(|(position, color)| {
-                    mask.inner[position] = color.get_perceived_lightness() < lightness * 100f32;
-                    Ok::<(), PaletteRetrievalError>(())
-                }),
-            MaskType::Range { range } => {
-                _ = image
-                    .colors
-                    .iter()
-                    .enumerate()
-                    .try_for_each(|(position, index)| {
-                        let other_range = self.get_range_of_index(index)?.clone();
-                        mask.inner[position] = other_range == range;
-                        Ok::<(), PaletteRetrievalError>(())
-                    });
-                Ok::<(), PaletteRetrievalError>(())
-            }
-        }?;
-        Ok(mask)
+impl IndexedImage {
+    pub fn make_mask(&self, mask_type: MaskType) -> Mask {
+        let inner = self
+            .pixels
+            .iter()
+            .map(|pixel| match mask_type {
+                MaskType::Step { lightness } => pixel.real_lightness < lightness * 100f32,
+                MaskType::Range { range } => pixel.range == range,
+            })
+            .collect();
+        Mask {
+            width: self.width,
+            height: self.height,
+            inner,
+        }
     }
 }

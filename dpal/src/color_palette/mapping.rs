@@ -1,97 +1,135 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 
-use super::{Mask, MaskType, Palette, PaletteRangeName};
-use crate::color::ConvertibleColor;
-use crate::error::PaletteRetrievalError;
-use crate::indexed_image::IndexedImage;
+use super::{Palette, PaletteIndex, RangeId, RangeSet};
+use crate::error::{MappingError, PaletteError};
+use crate::indexed_image::{IndexedImage, Pixel};
 
+/// Source range to target range assignments, resolved against the ranges
+/// of both palettes when loaded
+#[derive(Debug, Clone)]
 pub struct PaletteMapping {
-    mapping: HashMap<PaletteRangeName, PaletteRangeName>,
+    /// Target of each source range; None leaves the range untouched
+    targets: Vec<Option<RangeId>>,
 }
 
 impl PaletteMapping {
-    fn get_target_range(
-        &self,
-        source: &PaletteRangeName,
-    ) -> Result<&PaletteRangeName, PaletteRetrievalError> {
-        self.mapping
-            .get(source)
-            .ok_or(PaletteRetrievalError::Range {
-                name: Some(source.clone()),
-                index: None,
-            })
+    /// Mapping between two palettes; every source range must be mapped
+    pub fn load_between(
+        path: &Path,
+        source: &RangeSet,
+        target: &RangeSet,
+    ) -> Result<Self, PaletteError> {
+        PaletteMapping::load(path, source, target, true)
     }
-    pub fn new(path: PathBuf) -> Self {
-        let mapping_raw: Vec<(String, String)> =
-            ron::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        let mut mapping = HashMap::new();
-        for (source, target) in mapping_raw {
-            mapping.insert(source.into(), target.into());
+
+    /// Mapping within one palette; unmapped ranges are left untouched
+    pub fn load_within(path: &Path, ranges: &RangeSet) -> Result<Self, PaletteError> {
+        PaletteMapping::load(path, ranges, ranges, false)
+    }
+
+    fn load(
+        path: &Path,
+        source: &RangeSet,
+        target: &RangeSet,
+        require_complete: bool,
+    ) -> Result<Self, PaletteError> {
+        let text = fs::read_to_string(path).map_err(|error| MappingError::ReadError {
+            inner: format!("{}: {error}", path.display()),
+        })?;
+        let pairs: Vec<(String, String)> =
+            ron::from_str(&text).map_err(|error| MappingError::ReadError {
+                inner: format!("{}: {error}", path.display()),
+            })?;
+
+        let mut problems = vec![];
+        let mut assigned: HashMap<RangeId, &str> = HashMap::new();
+        let mut targets = vec![None; source.get_range_count()];
+        for (source_name, target_name) in &pairs {
+            let source_range = source.get_range_id(&source_name.as_str().into());
+            let target_range = target.get_range_id(&target_name.as_str().into());
+            if source_range.is_err() {
+                problems.push(format!("source range \"{source_name}\" does not exist"));
+            }
+            if target_range.is_err() {
+                problems.push(format!("target range \"{target_name}\" does not exist"));
+            }
+            let (Ok(source_range), Ok(target_range)) = (source_range, target_range) else {
+                continue;
+            };
+            match assigned.insert(source_range, target_name) {
+                Some(previous) if previous != target_name => problems.push(format!(
+                    "source range \"{source_name}\" is mapped to both \"{previous}\" and \"{target_name}\""
+                )),
+                _ => targets[source_range.get_position()] = Some(target_range),
+            }
         }
-        PaletteMapping { mapping }
+        if require_complete {
+            source
+                .get_range_ids()
+                .filter(|range| targets[range.get_position()].is_none())
+                .for_each(|range| {
+                    problems.push(format!(
+                        "source range \"{}\" is not mapped",
+                        source.get_range_name(range)
+                    ))
+                });
+        }
+        if !problems.is_empty() {
+            return Err(MappingError::InvalidMapping {
+                path: path.display().to_string(),
+                problems,
+            }
+            .into());
+        }
+        Ok(PaletteMapping { targets })
+    }
+
+    pub fn get_target_range(&self, source: RangeId) -> Option<RangeId> {
+        self.targets.get(source.get_position()).copied().flatten()
     }
 }
 
 impl Palette {
+    /// Replaces each color with the color of its mapped target range in
+    /// `target_palette` nearest in perceived lightness
     pub fn transform_into(
-        mut self,
-        mapping: PaletteMapping,
-        target_palette: Palette,
-    ) -> Result<Self, PaletteRetrievalError> {
-        let mut new_colors = self.colors.clone();
-
-        _ = self.colors.iter().try_for_each(|(index, color)| {
-            let range = self.get_range_of_index(index)?;
-            let target_range = mapping.get_target_range(range)?;
-            println!("Mapping {} to {}", &range.inner, &target_range.inner);
-            _ = new_colors.insert(
-                index.clone(),
-                target_palette
-                    .get_color_of_index(
-                        &target_palette
-                            .quantise_in_range(target_range, ConvertibleColor::from(*color))?,
-                    )?
-                    .into(),
-            );
-
-            Ok::<(), PaletteRetrievalError>(())
-        });
-        self.colors = new_colors;
-        Ok(self)
+        self,
+        mapping: &PaletteMapping,
+        target_palette: &Palette,
+    ) -> Result<Self, PaletteError> {
+        let colors = (0..self.len())
+            .map(|position| {
+                let source_range = self.ranges.get_core_range(PaletteIndex::from(position));
+                let target_range = mapping.get_target_range(source_range).ok_or_else(|| {
+                    MappingError::Unmapped {
+                        name: self.ranges.get_range_name(source_range).clone(),
+                    }
+                })?;
+                let index =
+                    target_palette.quantise_in_range(target_range, self.lightness[position]);
+                Ok(target_palette.colors[index.get_position()])
+            })
+            .collect::<Result<Vec<_>, PaletteError>>()?;
+        Ok(self.replace_colors(colors))
     }
 
-    pub fn remap_image(&self, image: &mut IndexedImage, mapping: PaletteMapping) {
-        let mut masks: Vec<Mask> = vec![];
-        let _ = mapping
-            .mapping
+    /// Moves pixels of each mapped range into its target range, quantising
+    /// their real lightness there; unmapped pixels are left untouched
+    pub fn remap_image(&self, image: &IndexedImage, mapping: &PaletteMapping) -> IndexedImage {
+        let pixels = image
+            .pixels
             .iter()
-            .enumerate()
-            .try_for_each(|(position, (source, _))| {
-                let mask = self.make_mask(
-                    image,
-                    MaskType::Range {
-                        range: source.clone(),
-                    },
-                )?;
-                masks.insert(position, mask);
-                Ok::<(), PaletteRetrievalError>(())
-            });
-        mapping
-            .mapping
-            .iter()
-            .enumerate()
-            .for_each(|(position, (_, target))| {
-                let mask = masks.get(position).unwrap();
-                mask.inner.iter().enumerate().for_each(|(index, mask)| {
-                    let color = self
-                        .get_color_of_index(image.colors.get(index).unwrap())
-                        .unwrap();
-                    if mask == &true {
-                        image.colors[index] = self.quantise_in_range(target, color).unwrap();
-                    }
-                });
-            });
+            .map(|pixel| match mapping.get_target_range(pixel.range) {
+                Some(range) => Pixel {
+                    index: self.quantise_in_range(range, pixel.real_lightness),
+                    range,
+                    ..*pixel
+                },
+                None => *pixel,
+            })
+            .collect();
+        IndexedImage::create_from_pixels(image.width, image.height, pixels)
     }
 }
