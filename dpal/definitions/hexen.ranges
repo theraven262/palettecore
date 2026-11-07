@@ -1,0 +1,227 @@
+[
+(
+    name: "Grayscale",
+    colors: [
+        [0, 32],
+        [255, 255]
+    ]
+),
+(
+    name: "Ghost",
+    colors: [
+        [33, 50]
+    ],
+    darker: Some([
+        [51, 51],
+        [186, 188],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [29, 32]
+    ])
+),
+(
+    name: "Emerald",
+    colors: [
+        [51, 66]
+    ],
+    darker: Some([
+        [186, 187],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [43, 50],
+        [29, 32]
+    ])
+),
+(
+    name: "Steel",
+    colors: [
+        [67, 80]
+    ],
+    darker: Some([
+        [146, 150],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [24, 32]
+    ])
+),
+(
+    name: "Sand",
+    colors: [
+        [81, 96]
+    ],
+    darker: Some([
+        [122, 125],
+        [97, 97],
+        [164, 165],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [27, 32]
+    ])
+),
+(
+    name: "Dirt",
+    colors: [
+        [97, 121]
+    ],
+    darker: Some([
+        [164, 165],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [28, 32]
+    ])
+),
+(
+    name: "Gold",
+    colors: [
+        [122, 145]
+    ],
+    darker: Some([
+        [97, 97],
+        [164, 165],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [32, 32]
+    ])
+),
+(
+    name: "Blue",
+    colors: [
+        [146, 163]
+    ],
+    darker: Some([
+        [0, 2]
+    ]),
+    lighter: Some([
+        [25, 32]
+    ])
+),
+(
+    name: "Red",
+    colors: [
+        [164, 185]
+    ],
+    darker: Some([
+        [0, 2]
+    ]),
+    lighter: Some([
+        [29, 32]
+    ])
+),
+(
+    name: "Green",
+    colors: [
+        [186, 202]
+    ],
+    darker: Some([
+        [0, 2]
+    ]),
+    lighter: Some([
+        [213, 216],
+        [32, 32]
+    ])
+),
+(
+    name: "Yellow",
+    colors: [
+        [203, 210]
+    ],
+    darker: Some([
+        [122, 130],
+        [97, 97],
+        [164, 165],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [145, 145],
+        [32, 32]
+    ])
+),
+(
+    name: "GlowingGreen",
+    colors: [
+        [211, 216]
+    ],
+    darker: Some([
+        [186, 198],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [32, 32]
+    ])
+),
+(
+    name: "GlowingBlue",
+    colors: [
+        [217, 223]
+    ],
+    darker: Some([
+        [146, 156],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [31, 32]
+    ])
+),
+(
+    name: "Flame",
+    colors: [
+        [224, 230]
+    ],
+    darker: Some([
+        [164, 180],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [32, 32]
+    ])
+),
+(
+    name: "Violet",
+    colors: [
+        [231, 239]
+    ],
+    darker: Some([
+        [146, 153],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [28, 32]
+    ])
+),
+(
+    name: "Wine",
+    colors: [
+        [240, 245]
+    ],
+    darker: Some([
+        [164, 168],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [184, 185],
+        [29, 32]
+    ])
+),(
+    name: "Mud",
+    colors: [
+        [246, 254]
+    ],
+    darker: Some([
+        [81, 81],
+        [122, 125],
+        [97, 97],
+        [164, 165],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [140, 145],
+        [32, 32]
+    ])
+),
+]

@@ -1,0 +1,155 @@
+[
+(
+    name: "Grayscale",
+    colors: [
+        [0, 31],
+        [240, 240]
+    ]
+),
+(
+    name: "Lime",
+    colors: [
+        [32, 63]
+    ],
+    darker: Some([
+        [111, 111],
+        [240, 240]
+    ]),
+    lighter: Some([
+        [1, 6]
+    ])
+),
+(
+    name: "Red",
+    colors: [
+        [64, 79]
+    ],
+    darker: Some([
+        [240, 240]
+    ]),
+    lighter: Some([
+        [160, 168],
+        [192, 192],
+        [1, 4]
+    ])
+),
+(
+    name: "Yellow",
+    colors: [
+        [80, 95]
+    ],
+    darker: Some([
+        [240, 240]
+    ]),
+    lighter: Some([
+        [1, 1]
+    ])
+),
+(
+    name: "Green",
+    colors: [
+        [96, 111]
+    ],
+    darker: Some([
+        [240, 240]
+    ]),
+    lighter: Some([
+        [1, 2]
+    ])
+),
+(
+    name: "Steel",
+    colors: [
+        [112, 127]
+    ],
+    darker: Some([
+        [240, 240]
+    ]),
+    lighter: Some([
+        [1, 3]
+    ])
+),
+(
+    name: "Dust",
+    colors: [
+        [128, 143]
+    ],
+    darker: Some([
+        [189, 191],
+        [240, 240]
+    ]),
+    lighter: Some([
+        [192, 193],
+        [1, 6]
+    ])
+),
+(
+    name: "Blue",
+    colors: [
+        [144, 159]
+    ],
+    darker: Some([
+        [127, 127],
+        [240, 240]
+    ]),
+    lighter: Some([
+        [1, 6]
+    ])
+),
+(
+    name: "Dirt",
+    colors: [
+        [160, 191]
+    ],
+    darker: Some([
+        [240, 240]
+    ]),
+    lighter: Some([
+        [192, 192],
+        [1, 4]
+    ])
+),
+(
+    name: "Sand",
+    colors: [
+        [192, 223]
+    ],
+    darker: Some([
+        [189, 191],
+        [240, 240]
+    ]),
+    lighter: Some([
+        [1, 4]
+    ])
+),
+(
+    name: "FullbrightOrange",
+    colors: [
+        [224, 234]
+    ]
+),
+(
+    name: "FullbrightRed",
+    colors: [
+        [235, 239]
+    ]
+),
+(
+    name: "FullbrightGreen",
+    colors: [
+        [241, 246]
+    ]
+),
+(
+    name: "FullbrightBlue",
+    colors: [
+        [247, 251]
+    ]
+),
+(
+    name: "FullbrightWhite",
+    colors: [
+        [252, 255]
+    ]
+)
+]

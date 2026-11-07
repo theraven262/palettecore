@@ -1,0 +1,14 @@
+[package]
+name = "dpal"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+image = "0.25.10"
+palette = "0.7.6"
+plotters = { version = "0.3.7", optional = true }
+ron = "0.12.1"
+serde = { version = "1.0.228", features = ["serde_derive"] }
+
+[features]
+plot = ["dep:plotters"]

@@ -1,0 +1,185 @@
+[
+(
+    name: "Grayscale",
+    colors: [
+        [0, 35],
+        [252, 255]
+    ]
+),
+(
+    name: "Ghost",
+    colors: [
+        [36, 51]
+    ],
+    darker: Some([
+        [0, 8]
+    ]),
+    lighter: Some([
+        [28, 35]
+    ])
+),
+(
+    name: "Steel",
+    colors: [
+        [52, 65]
+    ],
+    darker: Some([
+        [185, 188],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [33, 35]
+    ])
+),
+(
+    name: "Dirt",
+    colors: [
+        [66, 94]
+    ],
+    darker: Some([
+        [251, 251],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [32, 35]
+    ])
+),
+(
+    name: "Sand",
+    colors: [
+        [95, 110]
+    ],
+    darker: Some([
+        [111, 113],
+        [66, 66],
+        [251, 251],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [25, 35]
+    ])
+),
+(
+    name: "Gold",
+    colors: [
+        [111, 136]
+    ],
+    darker: Some([
+        [66, 66],
+        [251, 251],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [33, 35]
+    ])
+),
+(
+    name: "Yellow",
+    colors: [
+        [137, 144]
+    ],
+    darker: Some([
+        [145, 153],
+        [248, 251],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [35, 35]
+    ])
+),
+(
+    name: "Red",
+    colors: [
+        [145, 168],
+        [248, 251]
+    ],
+    darker: Some([
+        [0, 1]
+    ]),
+    lighter: Some([
+        [33, 35]
+    ])
+),
+(
+    name: "Pink",
+    colors: [
+        [169, 176],
+    ],
+    darker: Some([
+        [185, 193],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [183, 184],
+        [65, 65],
+        [33, 35]
+    ])
+),
+(
+    name: "Violet",
+    colors: [
+        [177, 184],
+    ],
+    darker: Some([
+        [185, 193],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [65, 65],
+        [33, 35]
+    ])
+),
+(
+    name: "Blue",
+    colors: [
+        [185, 208],
+    ],
+    darker: Some([
+        [0, 1]
+    ]),
+    lighter: Some([
+        [34, 35]
+    ])
+),
+(
+    name: "Green",
+    colors: [
+        [209, 224],
+    ],
+    darker: Some([
+        [0, 2]
+    ]),
+    lighter: Some([
+        [33, 35]
+    ])
+),
+(
+    name: "DullGreen",
+    colors: [
+        [225, 240],
+    ],
+    darker: Some([
+        [209, 209],
+        [0, 2]
+    ]),
+    lighter: Some([
+        [44, 51],
+        [28, 35]
+    ])
+),
+(
+    name: "Flame",
+    colors: [
+        [241, 247],
+    ],
+    darker: Some([
+        [145, 159],
+        [248, 251],
+        [0, 1]
+    ]),
+    lighter: Some([
+        [144, 144],
+        [35, 35]
+    ])
+)
+]
