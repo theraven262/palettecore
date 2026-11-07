@@ -28,27 +28,27 @@ struct Args {
     #[arg(long, default_value = "Grayscale")]
     dark_range_name: Option<String>,
     #[arg(long, default_value = "Grayscale")]
-    invuln_range_name: Option<String>
+    invuln_range_name: Option<String>,
 }
 
 fn main() -> Result<(), PaletteError> {
     let args = Args::parse();
 
     let palette_array = Palette::new(
-        LoadedImage::from(PathBuf::from(args.palette_path)),
-        PathBuf::from(args.definition_path),
+        LoadedImage::load(&PathBuf::from(args.palette_path))?,
+        &PathBuf::from(args.definition_path),
     )?;
 
     Colormap::new(
         &palette_array,
         args.dark_range_name.unwrap().into(),
         args.invuln_range_name.unwrap().into(),
-        args.falloff.unwrap().into(),
-        args.exponent.unwrap().into(),
+        args.falloff.unwrap(),
+        args.exponent.unwrap(),
         args.dark_level.unwrap(),
-        args.black_min_distance.unwrap()
+        args.black_min_distance.unwrap(),
     )?
-    .save(&palette_array, PathBuf::from(args.savename));
+    .save(&palette_array, &PathBuf::from(args.savename))?;
 
     Ok(())
 }
