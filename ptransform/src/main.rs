@@ -20,8 +20,9 @@ struct Args {
     palette_path: String,
     #[arg(short)]
     definition_path: String,
-    #[arg(short, default_value = "0.175")]
-    contrast: f32,
+    /// Scales the source palette's perceived lightness by 1 + this before mapping
+    #[arg(short = 'c', long, default_value = "0.175")]
+    brighten: f32,
     #[arg(long)]
     target_path: String,
     #[arg(long)]
@@ -63,7 +64,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     )?;
     let source_palette = image_palette
         .clone()
-        .apply_contrast(args.contrast)
+        .brighten(args.brighten)
         .transform_into(&mapping, &target_palette)?;
 
     source_palette.save_self(&PathBuf::from(args.target_path))?;
