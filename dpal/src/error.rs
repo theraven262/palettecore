@@ -102,7 +102,10 @@ impl fmt::Display for MappingError {
         match self {
             MappingError::ReadError { inner } => write!(f, "cannot read mapping {inner}"),
             MappingError::InvalidMapping { path, problems } => {
-                write!(f, "invalid mapping {path}:")?;
+                match path.is_empty() {
+                    true => write!(f, "invalid mapping:")?,
+                    false => write!(f, "invalid mapping {path}:")?,
+                }
                 write_problems(f, problems)
             }
             MappingError::Unmapped { name } => {

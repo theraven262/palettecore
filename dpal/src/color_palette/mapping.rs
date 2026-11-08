@@ -22,32 +22,57 @@ impl PaletteMapping {
         source: &RangeSet,
         target: &RangeSet,
     ) -> Result<Self, PaletteError> {
-        PaletteMapping::load(path, source, target, true)
+        let pairs = PaletteMapping::read_pairs(path)?;
+        PaletteMapping::create(&pairs, source, target, true, &path.display().to_string())
     }
 
     /// Mapping within one palette; unmapped ranges are left untouched
     pub fn load_within(path: &Path, ranges: &RangeSet) -> Result<Self, PaletteError> {
-        PaletteMapping::load(path, ranges, ranges, false)
+        let pairs = PaletteMapping::read_pairs(path)?;
+        PaletteMapping::create(&pairs, ranges, ranges, false, &path.display().to_string())
     }
 
-    fn load(
-        path: &Path,
+    /// Mapping between two palettes from (source, target) range name pairs;
+    /// every source range must be mapped
+    pub fn create_between(
+        pairs: &[(String, String)],
         source: &RangeSet,
         target: &RangeSet,
-        require_complete: bool,
     ) -> Result<Self, PaletteError> {
+        PaletteMapping::create(pairs, source, target, true, "")
+    }
+
+    /// Mapping within one palette from (source, target) range name pairs;
+    /// unmapped ranges are left untouched
+    pub fn create_within(pairs: &[(String, String)], ranges: &RangeSet) -> Result<Self, PaletteError> {
+        PaletteMapping::create(pairs, ranges, ranges, false, "")
+    }
+
+    /// The (source, target) range name pairs of a .map file, unchecked
+    pub fn read_pairs(path: &Path) -> Result<Vec<(String, String)>, PaletteError> {
         let text = fs::read_to_string(path).map_err(|error| MappingError::ReadError {
             inner: format!("{}: {error}", path.display()),
         })?;
-        let pairs: Vec<(String, String)> =
-            ron::from_str(&text).map_err(|error| MappingError::ReadError {
+        ron::from_str(&text).map_err(|error| {
+            MappingError::ReadError {
                 inner: format!("{}: {error}", path.display()),
-            })?;
+            }
+            .into()
+        })
+    }
 
+    /// `origin` names the mapping in problems: its path, or empty
+    fn create(
+        pairs: &[(String, String)],
+        source: &RangeSet,
+        target: &RangeSet,
+        require_complete: bool,
+        origin: &str,
+    ) -> Result<Self, PaletteError> {
         let mut problems = vec![];
         let mut assigned: HashMap<RangeId, &str> = HashMap::new();
         let mut targets = vec![None; source.get_range_count()];
-        for (source_name, target_name) in &pairs {
+        for (source_name, target_name) in pairs {
             let source_range = source.get_range_id(&source_name.as_str().into());
             let target_range = target.get_range_id(&target_name.as_str().into());
             if source_range.is_err() {
@@ -79,7 +104,7 @@ impl PaletteMapping {
         }
         if !problems.is_empty() {
             return Err(MappingError::InvalidMapping {
-                path: path.display().to_string(),
+                path: origin.to_string(),
                 problems,
             }
             .into());
