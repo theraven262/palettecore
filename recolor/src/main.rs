@@ -1,5 +1,3 @@
-mod pipeline;
-
 use clap::{Parser, Subcommand};
 use dpal::{
     LoadedImage,
@@ -12,7 +10,7 @@ use std::{
     thread,
 };
 
-use crate::pipeline::{Dump, Pipeline, format_problems, run_pipeline};
+use recolor::pipeline::{Dump, Pipeline, Structure, format_problems, run_pipeline};
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Indexed texture pipelines")]
@@ -112,10 +110,19 @@ fn run_parallel<T: Sync, E: std::fmt::Display + Send>(
     })
 }
 
-fn load_pipeline(path: &Path, dumps: &[String]) -> Result<(Pipeline, pipeline::Structure), String> {
+fn load_pipeline(path: &Path, dumps: &[String]) -> Result<(Pipeline, Structure), String> {
     let pipeline = Pipeline::load(path)?;
-    let structure = pipeline
-        .check_structure(dumps)
+    let mut structure = pipeline.check_structure(dumps);
+    // Editors evaluate unfinished pipelines, but a run needs something to
+    // write
+    if pipeline.outputs.is_empty() {
+        let problem = "the pipeline has no outputs".to_string();
+        match &mut structure {
+            Ok(_) => structure = Err(vec![problem]),
+            Err(problems) => problems.push(problem),
+        }
+    }
+    let structure = structure
         .map_err(|problems| format!("invalid pipeline {}:{}", path.display(), format_problems(&problems)))?;
     structure
         .unused
@@ -190,13 +197,21 @@ fn run(
 
 fn validate(pipeline_path: &Path, sets: Vec<(String, String)>) -> Result<ExitCode, String> {
     let (pipeline, structure) = load_pipeline(pipeline_path, &[])?;
-    let params = sets
+    let params: HashMap<String, String> = sets
         .into_iter()
         .map(|(name, value)| (name, make_absolute(&value)))
         .collect();
-    pipeline
-        .prepare(&get_base_dir(pipeline_path), params, false)
-        .map_err(|problems| format!("invalid pipeline {}:{}", pipeline_path.display(), format_problems(&problems)))?;
+    let mut problems = pipeline.check_params(&params, false);
+    if problems.is_empty() {
+        problems = pipeline.check_resources(&get_base_dir(pipeline_path), &params);
+    }
+    if !problems.is_empty() {
+        return Err(format!(
+            "invalid pipeline {}:{}",
+            pipeline_path.display(),
+            format_problems(&problems)
+        ));
+    }
     println!(
         "ok: {} ({} nodes, {} evaluated for {} outputs)",
         pipeline_path.display(),

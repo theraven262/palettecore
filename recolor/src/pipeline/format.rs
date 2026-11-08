@@ -59,7 +59,7 @@ pub enum OutputFormat {
 }
 
 /// A secondary input: a node name, or a node placed on the primary input
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum Input {
     Name(String),
@@ -100,7 +100,7 @@ impl Input {
 
 /// Amount of a lightness operation: a constant, or `scale · L / 100` read
 /// per pixel from another image's real lightness
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum Amount {
     Constant(f32),
@@ -111,14 +111,14 @@ pub enum Amount {
     },
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy)]
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq)]
 pub enum Direction {
     #[default]
     Horizontal,
     Vertical,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
 pub enum MirrorAxis {
     Horizontal,
     Vertical,
@@ -135,7 +135,7 @@ impl From<MirrorAxis> for Axis {
 
 /// Nodes; the primary input (`input`, `base`) sets the output size,
 /// secondary inputs (`Input`) are placed on it and wrap unless told not to
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub enum Op {
     // Sources
     Load {
@@ -273,7 +273,9 @@ impl Op {
                 Amount::Constant(_) => vec![(input, Image)],
                 Amount::From { from, .. } => vec![(input, Image), (from.get_node(), Image)],
             },
-            Op::Multiply { input, by, .. } | Op::RemapBy { input, by } => vec![(input, Image), (by.get_node(), Image)],
+            Op::Multiply { input, by, .. } | Op::RemapBy { input, by } => {
+                vec![(input, Image), (by.get_node(), Image)]
+            }
             Op::Not { input } => vec![(input, Mask)],
             Op::And { input, with } | Op::Or { input, with } => {
                 vec![(input, Mask), (with.get_node(), Mask)]
@@ -283,6 +285,15 @@ impl Op {
                 inputs.extend(mask.iter().map(|mask| (mask.get_node(), Mask)));
                 inputs
             }
+        }
+    }
+
+    /// Path templates of files the node reads
+    pub fn get_file_templates(&self) -> Vec<&str> {
+        match self {
+            Op::Load { path } => vec![path],
+            Op::Remap { map, .. } => vec![map],
+            _ => vec![],
         }
     }
 

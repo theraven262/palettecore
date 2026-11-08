@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::format::{Op, Pipeline};
+use super::format::Pipeline;
 use super::template::{get_param_of_key, get_template_keys};
 
 pub struct Structure {
@@ -26,10 +26,8 @@ impl Pipeline {
             ("palette ranges".to_string(), self.palette.ranges.as_str()),
         ];
         for (name, op) in &self.nodes {
-            match op {
-                Op::Load { path } => templates.push((format!("node \"{name}\""), path)),
-                Op::Remap { map, .. } => templates.push((format!("node \"{name}\""), map)),
-                _ => (),
+            for template in op.get_file_templates() {
+                templates.push((format!("node \"{name}\""), template));
             }
         }
         for (node, output) in &self.outputs {
@@ -53,9 +51,6 @@ impl Pipeline {
                     Some(_) => (),
                 }
             }
-        }
-        if self.outputs.is_empty() {
-            problems.push("the pipeline has no outputs".to_string());
         }
         for node in self.outputs.keys().chain(extra_roots) {
             if !self.nodes.contains_key(node) {
