@@ -160,6 +160,10 @@ pub enum Op {
         input: String,
         map: String,
     },
+    RemapBy {
+        input: String,
+        by: Input,
+    },
     // Lightness
     Darken {
         input: String,
@@ -266,7 +270,7 @@ impl Op {
                 Amount::Constant(_) => vec![(input, Image)],
                 Amount::From { from, .. } => vec![(input, Image), (from.get_node(), Image)],
             },
-            Op::Multiply { input, by } => vec![(input, Image), (by.get_node(), Image)],
+            Op::Multiply { input, by } | Op::RemapBy { input, by } => vec![(input, Image), (by.get_node(), Image)],
             Op::Not { input } => vec![(input, Mask)],
             Op::And { input, with } | Op::Or { input, with } => {
                 vec![(input, Mask), (with.get_node(), Mask)]

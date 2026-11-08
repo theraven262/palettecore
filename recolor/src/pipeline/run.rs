@@ -249,6 +249,11 @@ impl Prepared<'_> {
             Op::Remap { input, .. } => {
                 Value::Image(palette.remap_image(get_image(input), &self.mappings[name]))
             }
+            Op::RemapBy { input, by } => Value::Image(palette.remap_image_by(
+                get_image(input),
+                get_image(by.get_node()),
+                by.get_placement(),
+            )),
             Op::Darken { input, amount } => {
                 shift_lightness(input, LightnessOp::Darken, get_amounts(input, amount))?
             }

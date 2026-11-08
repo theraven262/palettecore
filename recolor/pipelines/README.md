@@ -90,6 +90,7 @@ operations.
 | `Gradient` | `width, height, range, from, to, direction: Horizontal\|Vertical` | image in `range`, real lightness `from`→`to` (0–1) |
 | **Ranges** | | |
 | `Remap` | `input, map` | mapped ranges re-quantised from real lightness; unmapped ranges unchanged |
+| `RemapBy` | `input, by` | every pixel moved into the range of the `by` pixel over it, re-quantised from its own real lightness; pixels `by` doesn't cover, or covers with a fully transparent pixel, are unchanged |
 | **Lightness** | | |
 | `Darken` | `input, amount` | L · (1 − a) |
 | `Brighten` | `input, amount` | L · (1 + a) |
