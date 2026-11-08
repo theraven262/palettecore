@@ -94,7 +94,7 @@ operations.
 | **Lightness** | | |
 | `Darken` | `input, amount` | L · (1 − a) |
 | `Brighten` | `input, amount` | L · (1 + a) |
-| `Multiply` | `input, by` | L · L_by / 100 |
+| `Multiply` | `input, by, strength` (optional, default 1) | L · (1 − s · (1 − L_by / 100)): 1 is a full multiply, 0.5 half the effect, 0 none |
 | `Invert` | `input` | 100 − L |
 | **Masks** | | |
 | `StepMask` | `input, lightness` | set where real lightness < `lightness` (0–1) |

@@ -260,17 +260,36 @@ impl Prepared<'_> {
             Op::Brighten { input, amount } => {
                 shift_lightness(input, LightnessOp::Brighten, get_amounts(input, amount))?
             }
-            Op::Multiply { input, by } => shift_lightness(
+            Op::Multiply {
                 input,
-                LightnessOp::Multiply,
-                get_amounts(
+                by,
+                strength,
+            } => {
+                // Factor 1 − s · (1 − L_by/100): reading `by` with scale s
+                // gives s · L_by/100, so 1 − s is added
+                let amounts = match get_amounts(
                     input,
                     &Amount::From {
                         from: by.clone(),
-                        scale: 1f32,
+                        scale: *strength,
                     },
-                ),
-            )?,
+                ) {
+                    Amounts::PerPixel {
+                        width,
+                        height,
+                        values,
+                    } => Amounts::PerPixel {
+                        width,
+                        height,
+                        values: values
+                            .into_iter()
+                            .map(|value| value.map(|value| value + 1f32 - strength))
+                            .collect(),
+                    },
+                    constant => constant,
+                };
+                shift_lightness(input, LightnessOp::Multiply, amounts)?
+            }
             Op::Invert { input } => {
                 shift_lightness(input, LightnessOp::Invert, Amounts::Constant(0f32))?
             }

@@ -176,6 +176,9 @@ pub enum Op {
     Multiply {
         input: String,
         by: Input,
+        /// 0 leaves the input unchanged, 1 multiplies fully
+        #[serde(default = "get_one")]
+        strength: f32,
     },
     Invert {
         input: String,
@@ -270,7 +273,7 @@ impl Op {
                 Amount::Constant(_) => vec![(input, Image)],
                 Amount::From { from, .. } => vec![(input, Image), (from.get_node(), Image)],
             },
-            Op::Multiply { input, by } | Op::RemapBy { input, by } => vec![(input, Image), (by.get_node(), Image)],
+            Op::Multiply { input, by, .. } | Op::RemapBy { input, by } => vec![(input, Image), (by.get_node(), Image)],
             Op::Not { input } => vec![(input, Mask)],
             Op::And { input, with } | Op::Or { input, with } => {
                 vec![(input, Mask), (with.get_node(), Mask)]
