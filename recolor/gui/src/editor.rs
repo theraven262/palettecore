@@ -2,9 +2,11 @@
 //! value changed
 
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 use eframe::egui::{self, Color32, Sense, SliderClamping, Vec2};
-use recolor::pipeline::{Amount, Direction, Input, MirrorAxis, Op};
+use dpal::color_palette::PaletteMapping;
+use recolor::pipeline::{Amount, Direction, Input, MapSource, MirrorAxis, Op};
 
 /// What the forms offer as choices
 pub struct Choices<'a> {
@@ -16,6 +18,8 @@ pub struct Choices<'a> {
     pub ranges: Vec<String>,
     /// Palette colors by index
     pub colors: Vec<[u8; 4]>,
+    /// Directory of the pipeline file, which paths are relative to
+    pub base_dir: &'a Path,
 }
 
 pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
@@ -57,7 +61,7 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                 }
                 Op::Remap { input, map } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
-                    row(ui, "map", &mut |ui| edit_path(ui, "map", map));
+                    row(ui, "map", &mut |ui| edit_map(ui, map, choices));
                 }
                 Op::RemapBy { input, by } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
@@ -167,17 +171,24 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
     changed
 }
 
+/// How an empty choice reads: an input that is not connected
+const NOT_CONNECTED: &str = "not connected";
+
 /// A choice among `options`; a value not among them (such as a node that
 /// no longer exists) stays selected until replaced
 fn edit_choice<T: AsRef<str>>(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[T]) -> bool {
+    let get_label = |option: &str| match option.is_empty() {
+        true => NOT_CONNECTED.to_string(),
+        false => option.to_string(),
+    };
     let mut changed = false;
     egui::ComboBox::from_id_salt(id)
-        .selected_text(value.as_str())
+        .selected_text(get_label(value))
         .width(160f32)
         .show_ui(ui, |ui| {
             for option in options {
                 let option = option.as_ref();
-                if ui.selectable_label(value == option, option).clicked() && value != option {
+                if ui.selectable_label(value == option, get_label(option)).clicked() && value != option {
                     *value = option.to_string();
                     changed = true;
                 }
@@ -186,8 +197,10 @@ fn edit_choice<T: AsRef<str>>(ui: &mut egui::Ui, id: &str, value: &mut String, o
     changed
 }
 
+/// A node to read, or none
 fn edit_node(ui: &mut egui::Ui, id: &str, node: &mut String, nodes: &[&str]) -> bool {
-    edit_choice(ui, id, node, nodes)
+    let options: Vec<&str> = std::iter::once("").chain(nodes.iter().copied()).collect();
+    edit_choice(ui, id, node, &options)
 }
 
 /// A secondary input: node, position and wrapping. Written in the short
@@ -362,8 +375,118 @@ fn edit_index(ui: &mut egui::Ui, index: &mut u32, colors: &[[u8; 4]]) -> bool {
     changed
 }
 
+/// Range pairs written in the node, or a .map file, with conversion
+/// between the two
+fn edit_map(ui: &mut egui::Ui, map: &mut MapSource, choices: &Choices) -> bool {
+    let mut changed = false;
+    let in_node = matches!(map, MapSource::Pairs(_));
+    ui.horizontal(|ui| {
+        if ui.selectable_label(in_node, "in the node").clicked() && !in_node {
+            // Start from the file's pairs when it can be read
+            let pairs = match map {
+                MapSource::File(path) => PaletteMapping::read_pairs(&choices.base_dir.join(&*path)).unwrap_or_default(),
+                MapSource::Pairs(_) => vec![],
+            };
+            *map = MapSource::Pairs(pairs);
+            changed = true;
+        }
+        if ui.selectable_label(!in_node, "from a file").clicked() && in_node {
+            *map = MapSource::File(String::new());
+            changed = true;
+        }
+    });
+    // Set when the pairs were saved to a file the node should use
+    let mut saved_file = None;
+    match map {
+        MapSource::Pairs(pairs) => {
+            let mut removed = None;
+            egui::Grid::new("pairs").num_columns(4).show(ui, |ui| {
+                for (row, (source, target)) in pairs.iter_mut().enumerate() {
+                    changed |= edit_choice(ui, &format!("map source {row}"), source, &choices.ranges);
+                    ui.label("→");
+                    changed |= edit_choice(ui, &format!("map target {row}"), target, &choices.ranges);
+                    if ui.small_button("✕").on_hover_text("remove").clicked() {
+                        removed = Some(row);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(row) = removed {
+                pairs.remove(row);
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Add").on_hover_text("map another range").clicked() {
+                    // The first range not mapped yet, kept as it is
+                    let range = choices
+                        .ranges
+                        .iter()
+                        .find(|range| !pairs.iter().any(|(source, _)| source == *range))
+                        .or(choices.ranges.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    pairs.push((range.clone(), range));
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(!pairs.is_empty(), egui::Button::new("Save as file…"))
+                    .on_hover_text("write the pairs to a .map file and use that file, to share it")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_directory(choices.base_dir)
+                        .add_filter("range map", &["map"])
+                        .save_file()
+                {
+                    match std::fs::write(&path, create_map_text(pairs)) {
+                        Ok(()) => saved_file = Some(get_relative_path(&path, choices.base_dir)),
+                        Err(error) => {
+                            ui.colored_label(egui::Color32::from_rgb(230, 90, 90), format!("cannot write: {error}"));
+                        }
+                    }
+                }
+            });
+        }
+        MapSource::File(path) => {
+            ui.horizontal(|ui| {
+                if ui.button("File…").clicked()
+                    && let Some(picked) = rfd::FileDialog::new()
+                        .set_directory(choices.base_dir)
+                        .add_filter("range map", &["map"])
+                        .pick_file()
+                {
+                    *path = get_relative_path(&picked, choices.base_dir);
+                    changed = true;
+                }
+                changed |= edit_path(ui, "map", path);
+            });
+        }
+    }
+    if let Some(path) = saved_file {
+        *map = MapSource::File(path);
+        changed = true;
+    }
+    changed
+}
+
+/// `path` relative to `base_dir` when inside it, absolute otherwise
+fn get_relative_path(path: &Path, base_dir: &Path) -> String {
+    path.strip_prefix(base_dir)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+/// A .map file listing `pairs`
+fn create_map_text(pairs: &[(String, String)]) -> String {
+    let lines: String = pairs
+        .iter()
+        .map(|(source, target)| format!("    ({source:?}, {target:?}),\n"))
+        .collect();
+    format!("[\n{lines}]\n")
+}
+
 /// A path, applied when editing ends so half-typed paths are not loaded
-fn edit_path(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
+pub fn edit_path(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
     let buffer_id = ui.scope_id().with(("path buffer", id));
     let mut buffer = ui
         .data(|data| data.get_temp::<String>(buffer_id))

@@ -3416,6 +3416,7 @@ dependencies = [
  "clap",
  "dpal",
  "eframe",
+ "indexmap",
  "recolor",
  "rfd",
 ]

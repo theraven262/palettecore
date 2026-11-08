@@ -91,6 +91,13 @@ fn run_parallel<T: Sync, E: std::fmt::Display + Send>(
 fn load_pipeline(path: &Path, dumps: &[String]) -> Result<(Pipeline, Structure), String> {
     let pipeline = Pipeline::load(path)?;
     let mut structure = pipeline.check_structure(dumps);
+    // Editors keep unconnected nodes, but a run cannot use them
+    if let Ok(found) = &structure {
+        let problems = pipeline.check_connections(&found.order);
+        if !problems.is_empty() {
+            structure = Err(problems);
+        }
+    }
     // Editors evaluate unfinished pipelines, but a run needs something to
     // write
     if pipeline.outputs.is_empty() {

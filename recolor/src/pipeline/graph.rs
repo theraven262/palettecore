@@ -87,6 +87,20 @@ impl Pipeline {
         Ok(Structure { order, unused })
     }
 
+    /// Required inputs that are not connected, for nodes in `nodes`
+    pub fn check_connections(&self, nodes: &[String]) -> Vec<String> {
+        nodes
+            .iter()
+            .filter_map(|name| self.nodes.get(name).map(|op| (name, op)))
+            .flat_map(|(name, op)| {
+                op.get_input_slots()
+                    .into_iter()
+                    .filter(|slot| !slot.optional && slot.node.is_none())
+                    .map(move |slot| format!("node \"{name}\": input \"{}\" is not connected", slot.field))
+            })
+            .collect()
+    }
+
     fn visit<'a>(
         &'a self,
         name: &'a str,

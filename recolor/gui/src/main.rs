@@ -3,6 +3,7 @@
 
 mod app;
 mod editor;
+mod graph;
 
 use std::path::PathBuf;
 

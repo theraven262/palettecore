@@ -13,7 +13,7 @@ use dpal::color_palette::{
     PaletteIndex, PaletteMapping, PaletteRangeName, RangeId, RangeSelector,
 };
 
-use super::format::{Amount, Direction, Input, Op, Pipeline};
+use super::format::{Amount, Direction, Input, MapSource, Op, Pipeline};
 use super::template::expand_template;
 
 pub enum Value {
@@ -28,6 +28,8 @@ pub enum NodeError {
     Failed(String),
     /// An input of the node has no value
     Blocked { input: String },
+    /// A required input is not connected to any node
+    Unconnected { field: &'static str },
 }
 
 impl fmt::Display for NodeError {
@@ -35,6 +37,7 @@ impl fmt::Display for NodeError {
         match self {
             NodeError::Failed(problem) => write!(f, "{problem}"),
             NodeError::Blocked { input } => write!(f, "input \"{input}\" has no value"),
+            NodeError::Unconnected { field } => write!(f, "input \"{field}\" is not connected"),
         }
     }
 }
@@ -202,6 +205,13 @@ impl Session {
     }
 
     fn compute(&self, palette: &Palette, op: &Op, key: &Key) -> NodeResult {
+        if let Some(slot) = op
+            .get_input_slots()
+            .into_iter()
+            .find(|slot| !slot.optional && slot.node.is_none())
+        {
+            return Err(NodeError::Unconnected { field: slot.field });
+        }
         let mut inputs = HashMap::new();
         for (input, _) in op.get_inputs() {
             match self.get_result(input) {
@@ -298,10 +308,17 @@ impl Pipeline {
                     resolve_range(&palette, range).err().into_iter().collect()
                 }
                 Op::RangeMask { ranges, .. } => resolve_ranges(&palette, ranges).err().unwrap_or_default(),
-                Op::Remap { map, .. } => match resolve(map) {
+                Op::Remap {
+                    map: MapSource::File(map),
+                    ..
+                } => match resolve(map) {
                     Ok(path) => load_mapping(&palette, &path).err().into_iter().collect(),
                     Err(_) => continue,
                 },
+                Op::Remap {
+                    map: MapSource::Pairs(pairs),
+                    ..
+                } => create_mapping(&palette, pairs).err().into_iter().collect(),
                 _ => vec![],
             };
             problems.extend(found.into_iter().map(|problem| format!("node \"{name}\": {problem}")));
@@ -317,6 +334,10 @@ fn load_palette(image: &Path, ranges: &Path) -> Result<Palette, String> {
 
 fn load_mapping(palette: &Palette, path: &Path) -> Result<PaletteMapping, String> {
     PaletteMapping::load_within(path, palette.get_range_set()).map_err(|error| error.to_string())
+}
+
+fn create_mapping(palette: &Palette, pairs: &[(String, String)]) -> Result<PaletteMapping, String> {
+    PaletteMapping::create_within(pairs, palette.get_range_set()).map_err(|error| error.to_string())
 }
 
 fn resolve_range(palette: &Palette, name: &str) -> Result<RangeId, String> {
@@ -360,16 +381,19 @@ fn evaluate_op(
             .map_err(|error| error.to_string())
     };
     let get_amounts = |input: &str, amount: &Amount| match amount {
-        Amount::Constant(amount) => Amounts::Constant(*amount),
+        Amount::Constant(amount) => Ok(Amounts::Constant(*amount)),
+        Amount::From { from, .. } if from.get_node().is_empty() => {
+            Err("input \"amount\" is not connected".to_string())
+        }
         Amount::From { from, scale } => {
             let image = get_image(input);
-            Amounts::create_from_image(
+            Ok(Amounts::create_from_image(
                 get_image(from.get_node()),
                 image.get_width(),
                 image.get_height(),
                 from.get_placement(),
                 *scale,
-            )
+            ))
         }
     };
     let place_mask = |mask: &Input, width: usize, height: usize| {
@@ -419,8 +443,11 @@ fn evaluate_op(
                 (from + (to - from) * progress) * 100f32
             }))
         }
-        Op::Remap { input, .. } => {
-            let mapping = load_mapping(palette, files[0])?;
+        Op::Remap { input, map } => {
+            let mapping = match map {
+                MapSource::File(_) => load_mapping(palette, files[0])?,
+                MapSource::Pairs(pairs) => create_mapping(palette, pairs)?,
+            };
             Value::Image(palette.remap_image(get_image(input), &mapping))
         }
         Op::RemapBy { input, by } => Value::Image(palette.remap_image_by(
@@ -429,10 +456,10 @@ fn evaluate_op(
             by.get_placement(),
         )),
         Op::Darken { input, amount } => {
-            shift_lightness(input, LightnessOp::Darken, get_amounts(input, amount))?
+            shift_lightness(input, LightnessOp::Darken, get_amounts(input, amount)?)?
         }
         Op::Brighten { input, amount } => {
-            shift_lightness(input, LightnessOp::Brighten, get_amounts(input, amount))?
+            shift_lightness(input, LightnessOp::Brighten, get_amounts(input, amount)?)?
         }
         Op::Multiply {
             input,
@@ -447,7 +474,7 @@ fn evaluate_op(
                     from: by.clone(),
                     scale: *strength,
                 },
-            ) {
+            )? {
                 Amounts::PerPixel {
                     width,
                     height,
@@ -486,7 +513,8 @@ fn evaluate_op(
         Op::Combine { base, over, mask } => {
             let base = get_image(base);
             let (width, height) = (base.get_width(), base.get_height());
-            let mask = match mask {
+            // A mask input that is not connected means no mask
+            let mask = match mask.as_ref().filter(|mask| !mask.get_node().is_empty()) {
                 Some(mask) => place_mask(mask, width, height),
                 None => Mask::create_filled(width, height, true),
             };
@@ -649,6 +677,53 @@ mod tests {
         // The palette affects every result
         touch(&dir.join("palette.png"), 2_000);
         assert_eq!(evaluate(&mut session, &pipeline), ["both", "dark", "lit", "src"]);
+    }
+
+    #[test]
+    fn remaps_with_pairs_written_in_the_node() {
+        let dir = create_fixture("pairs");
+        let pipeline = parse(
+            r#"
+            "src": Load(path: "{input}"),
+            "red": Remap(input: "src", map: [("Gray", "Red")]),
+            "bad": Remap(input: "src", map: [("Gray", "Nope")]),
+            "#,
+        );
+        let mut session = create_session(&dir, "texture.png");
+        evaluate(&mut session, &pipeline);
+        let Some(Ok(value)) = session.get_result("red") else {
+            panic!("remap failed")
+        };
+        let Value::Image(image) = value.as_ref() else {
+            panic!()
+        };
+        // Red is indices 4 to 7
+        assert!(image.get_indices().iter().all(|index| (4..8).contains(&index.get_position())));
+        assert!(matches!(session.get_result("bad"), Some(Err(NodeError::Failed(problem))) if problem.contains("Nope")));
+        assert!(pipeline.check_resources(&dir, session.get_params()).iter().any(|problem| problem.contains("Nope")));
+    }
+
+    #[test]
+    fn unconnected_inputs_fail_only_their_node() {
+        let dir = create_fixture("unconnected");
+        let pipeline = parse(
+            r#"
+            "src": Load(path: "{input}"),
+            "lonely": Invert(input: ""),
+            "after": Invert(input: "lonely"),
+            "maskless": Combine(base: "src", over: "src", mask: ""),
+            "no_amount": Darken(input: "src", amount: (from: "")),
+            "#,
+        );
+        let mut session = create_session(&dir, "texture.png");
+        evaluate(&mut session, &pipeline);
+        assert_eq!(
+            session.get_result("lonely").unwrap().as_ref().err(),
+            Some(&NodeError::Unconnected { field: "input" })
+        );
+        assert!(matches!(session.get_result("after"), Some(Err(NodeError::Blocked { .. }))));
+        assert!(matches!(session.get_result("maskless"), Some(Ok(_))));
+        assert!(matches!(session.get_result("no_amount"), Some(Err(NodeError::Failed(problem))) if problem.contains("amount")));
     }
 
     #[test]

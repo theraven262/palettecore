@@ -22,17 +22,28 @@ recolor remap -p <palette> -d <ranges> -r <map> -s <source dir> -t <target dir>
 - `validate` checks the structure, parameters, range names and maps without
   processing any images.
 
-## Live viewer
+## Editor
 
 ```
 cargo run --release -p recolor-gui -- <pipeline.ron> [--set name=value]...
 ```
 
-Shows every node's result and re-evaluates whenever the pipeline file, or an
-image, map or palette it reads, is saved. Only nodes affected by a change are
-recomputed. Parameters can be edited in the window. Point at a pixel to see
-its index, range and real lightness; masks of the same size can be drawn over
-an image.
+Shows every node's result and re-evaluates after every change; only nodes
+affected by a change are recomputed. Saving the pipeline file, or an image,
+map or palette it reads, in another program updates the window too.
+
+- **Graph:** right-click the background to add a node; drag from a port to
+  another to connect (dropping an optional input on nothing disconnects
+  it); drag nodes to move them; Delete removes the selected node;
+  double-click opens its preview. Ctrl+scroll zooms, dragging the
+  background pans.
+- **Inspector:** the selected node's name and settings, and whether it is
+  written to a file.
+- **Preview:** zoomable; point at a pixel to see its index, range and real
+  lightness. Masks of the same size can be drawn over an image.
+- **Run** writes the outputs, **Batch** runs once per file of a folder.
+- Ctrl+S saves (comments inside the pipeline are not kept), Ctrl+Z and
+  Ctrl+Shift+Z undo and redo.
 
 ## Layout
 
@@ -50,6 +61,9 @@ Pipeline(
 )
 ```
 
+- An optional `layout: { "node": (x, y) }` section holds node positions for
+  the editor. Evaluation ignores it; nodes without a position are placed
+  automatically.
 - Paths are relative to the pipeline file and may use `{param}` and
   `{param_stem}` (the file name without directory or extension).
 - Only nodes needed by outputs or dumps are evaluated. Unused nodes produce a
@@ -101,7 +115,7 @@ operations.
 | `Fill` | `width, height, index` | image of one palette index |
 | `Gradient` | `width, height, range, from, to, direction: Horizontal\|Vertical` | image in `range`, real lightness `from`→`to` (0–1) |
 | **Ranges** | | |
-| `Remap` | `input, map` | mapped ranges re-quantised from real lightness; unmapped ranges unchanged |
+| `Remap` | `input, map` | mapped ranges re-quantised from real lightness; unmapped ranges unchanged. `map` lists `(source, target)` range pairs, `[("Red", "Blue")]`, or is the path of a `.map` file holding such a list |
 | `RemapBy` | `input, by` | every pixel moved into the range of the `by` pixel over it, re-quantised from its own real lightness; pixels `by` doesn't cover, or covers with a fully transparent pixel, are unchanged |
 | **Lightness** | | |
 | `Darken` | `input, amount` | L · (1 − a) |

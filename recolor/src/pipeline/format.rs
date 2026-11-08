@@ -14,6 +14,9 @@ pub struct Pipeline {
     /// In file order
     pub nodes: IndexMap<String, Op>,
     pub outputs: IndexMap<String, Output>,
+    /// Node positions in editors; not used for evaluation
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub layout: IndexMap<String, (i32, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -111,6 +114,15 @@ impl Input {
     }
 }
 
+/// Range pairs of a Remap: written in the node, or the path of a .map file
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum MapSource {
+    /// (source range, target range) names
+    Pairs(Vec<(String, String)>),
+    File(String),
+}
+
 /// Amount of a lightness operation: a constant, or `scale · L / 100` read
 /// per pixel from another image's real lightness
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
@@ -171,7 +183,7 @@ pub enum Op {
     // Ranges
     Remap {
         input: String,
-        map: String,
+        map: MapSource,
     },
     RemapBy {
         input: String,
@@ -267,9 +279,261 @@ impl fmt::Display for Kind {
     }
 }
 
+/// An input of a node: the field holding it, the node it reads if any, and
+/// the kind that node must produce. An empty node name in a pipeline means
+/// the input is not connected
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputSlot<'a> {
+    pub field: &'static str,
+    pub node: Option<&'a str>,
+    pub kind: Kind,
+    /// Whether the node works without this input
+    pub optional: bool,
+}
+
+/// Node types by menu group, as written in pipeline files
+pub const OP_GROUPS: &[(&str, &[&str])] = &[
+    ("Sources", &["Load", "Fill", "Gradient"]),
+    ("Ranges", &["Remap", "RemapBy"]),
+    ("Lightness", &["Darken", "Brighten", "Multiply", "Invert"]),
+    ("Masks", &["StepMask", "RangeMask", "Not", "And", "Or"]),
+    ("Composition", &["Combine"]),
+    ("Geometry", &["ScaleInt", "Crop", "Tile", "Mirror", "Rotate"]),
+];
+
 impl Op {
+    /// A node of type `name` with default settings, reading `image` and
+    /// `mask` wherever it needs inputs; `range` is a palette range name
+    pub fn create(name: &str, image: &str, mask: &str, range: &str) -> Option<Op> {
+        let (image, mask) = (image.to_string(), mask.to_string());
+        Some(match name {
+            "Load" => Op::Load { path: String::new() },
+            "Fill" => Op::Fill {
+                width: 64,
+                height: 64,
+                index: 0,
+            },
+            "Gradient" => Op::Gradient {
+                width: 64,
+                height: 64,
+                range: range.to_string(),
+                from: 1f32,
+                to: 0f32,
+                direction: Direction::Horizontal,
+            },
+            "Remap" => Op::Remap {
+                input: image,
+                map: MapSource::Pairs(vec![]),
+            },
+            "RemapBy" => Op::RemapBy {
+                by: Input::Name(image.clone()),
+                input: image,
+            },
+            "Darken" => Op::Darken {
+                input: image,
+                amount: Amount::Constant(0.25),
+            },
+            "Brighten" => Op::Brighten {
+                input: image,
+                amount: Amount::Constant(0.25),
+            },
+            "Multiply" => Op::Multiply {
+                by: Input::Name(image.clone()),
+                input: image,
+                strength: 1f32,
+            },
+            "Invert" => Op::Invert { input: image },
+            "StepMask" => Op::StepMask {
+                input: image,
+                lightness: 0.5,
+            },
+            "RangeMask" => Op::RangeMask {
+                input: image,
+                ranges: vec![],
+            },
+            "Not" => Op::Not { input: mask },
+            "And" => Op::And {
+                with: Input::Name(mask.clone()),
+                input: mask,
+            },
+            "Or" => Op::Or {
+                with: Input::Name(mask.clone()),
+                input: mask,
+            },
+            "Combine" => Op::Combine {
+                over: Input::Name(image.clone()),
+                base: image,
+                mask: None,
+            },
+            "ScaleInt" => Op::ScaleInt {
+                input: image,
+                factor: 2,
+            },
+            "Crop" => Op::Crop {
+                input: image,
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+            "Tile" => Op::Tile {
+                input: image,
+                width: 128,
+                height: 128,
+                at: (0, 0),
+            },
+            "Mirror" => Op::Mirror {
+                input: image,
+                axis: MirrorAxis::Horizontal,
+            },
+            "Rotate" => Op::Rotate {
+                input: image,
+                quarter_turns: 1,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Every input the node type has, connected or not
+    pub fn get_input_slots(&self) -> Vec<InputSlot<'_>> {
+        use Kind::{Image, Mask};
+        fn slot<'a>(field: &'static str, node: &'a str, kind: Kind) -> InputSlot<'a> {
+            InputSlot {
+                field,
+                node: Some(node).filter(|node| !node.is_empty()),
+                kind,
+                optional: false,
+            }
+        }
+        fn amount_slot(amount: &Amount) -> InputSlot<'_> {
+            let node = match amount {
+                Amount::Constant(_) => None,
+                Amount::From { from, .. } => Some(from.get_node()).filter(|node| !node.is_empty()),
+            };
+            InputSlot {
+                field: "amount",
+                node,
+                kind: Kind::Image,
+                optional: true,
+            }
+        }
+        match self {
+            Op::Load { .. } | Op::Fill { .. } | Op::Gradient { .. } => vec![],
+            Op::Remap { input, .. }
+            | Op::Invert { input }
+            | Op::StepMask { input, .. }
+            | Op::RangeMask { input, .. }
+            | Op::ScaleInt { input, .. }
+            | Op::Crop { input, .. }
+            | Op::Tile { input, .. }
+            | Op::Mirror { input, .. }
+            | Op::Rotate { input, .. } => vec![slot("input", input, Image)],
+            Op::Darken { input, amount } | Op::Brighten { input, amount } => {
+                vec![slot("input", input, Image), amount_slot(amount)]
+            }
+            Op::Multiply { input, by, .. } | Op::RemapBy { input, by } => {
+                vec![slot("input", input, Image), slot("by", by.get_node(), Image)]
+            }
+            Op::Not { input } => vec![slot("input", input, Mask)],
+            Op::And { input, with } | Op::Or { input, with } => {
+                vec![slot("input", input, Mask), slot("with", with.get_node(), Mask)]
+            }
+            Op::Combine { base, over, mask } => vec![
+                slot("base", base, Image),
+                slot("over", over.get_node(), Image),
+                InputSlot {
+                    field: "mask",
+                    node: mask.as_ref().map(Input::get_node).filter(|node| !node.is_empty()),
+                    kind: Mask,
+                    optional: true,
+                },
+            ],
+        }
+    }
+
+    /// Connects input `field` to `node`, keeping its placement; returns
+    /// whether the node has such an input
+    pub fn set_input(&mut self, field: &str, node: &str) -> bool {
+        let set_node = |input: &mut Input| match input {
+            Input::Name(name) | Input::Placed { node: name, .. } => *name = node.to_string(),
+        };
+        match (self, field) {
+            (
+                Op::Remap { input, .. }
+                | Op::Invert { input }
+                | Op::StepMask { input, .. }
+                | Op::RangeMask { input, .. }
+                | Op::ScaleInt { input, .. }
+                | Op::Crop { input, .. }
+                | Op::Tile { input, .. }
+                | Op::Mirror { input, .. }
+                | Op::Rotate { input, .. }
+                | Op::Darken { input, .. }
+                | Op::Brighten { input, .. }
+                | Op::Multiply { input, .. }
+                | Op::RemapBy { input, .. }
+                | Op::Not { input }
+                | Op::And { input, .. }
+                | Op::Or { input, .. },
+                "input",
+            )
+            | (Op::Combine { base: input, .. }, "base") => *input = node.to_string(),
+            (Op::Darken { amount, .. } | Op::Brighten { amount, .. }, "amount") => match amount {
+                Amount::From { from, .. } => set_node(from),
+                Amount::Constant(_) => {
+                    *amount = Amount::From {
+                        from: Input::Name(node.to_string()),
+                        scale: 1f32,
+                    }
+                }
+            },
+            (Op::Multiply { by, .. } | Op::RemapBy { by, .. }, "by") => set_node(by),
+            (Op::And { with, .. } | Op::Or { with, .. }, "with") => set_node(with),
+            (Op::Combine { over, .. }, "over") => set_node(over),
+            (Op::Combine { mask, .. }, "mask") => match mask {
+                Some(input) => set_node(input),
+                None => *mask = Some(Input::Name(node.to_string())),
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    /// Disconnects an input: optional ones are dropped, required ones are
+    /// left empty; returns whether it was connected
+    pub fn remove_input(&mut self, field: &str) -> bool {
+        let connected = self
+            .get_input_slots()
+            .iter()
+            .any(|slot| slot.field == field && slot.node.is_some());
+        match (self, field) {
+            (Op::Darken { amount, .. } | Op::Brighten { amount, .. }, "amount")
+                if matches!(amount, Amount::From { .. }) =>
+            {
+                *amount = Amount::Constant(0.25);
+                true
+            }
+            (Op::Combine { mask, .. }, "mask") if mask.is_some() => {
+                *mask = None;
+                true
+            }
+            (op, field) if connected => op.set_input(field, ""),
+            _ => false,
+        }
+    }
+
     /// Referenced nodes with the kind each must produce
     pub fn get_inputs(&self) -> Vec<(&str, Kind)> {
+        self.get_input_slots()
+            .into_iter()
+            .filter_map(|slot| slot.node.map(|node| (node, slot.kind)))
+            .collect()
+    }
+
+    /// The inputs as listed before input slots existed, to check slots
+    /// against
+    #[cfg(test)]
+    pub(crate) fn get_inputs_by_field_for_test(&self) -> Vec<(&str, Kind)> {
         use Kind::{Image, Mask};
         match self {
             Op::Load { .. } | Op::Fill { .. } | Op::Gradient { .. } => vec![],
@@ -331,7 +595,10 @@ impl Op {
     pub fn get_file_templates(&self) -> Vec<&str> {
         match self {
             Op::Load { path } => vec![path],
-            Op::Remap { map, .. } => vec![map],
+            Op::Remap {
+                map: MapSource::File(map),
+                ..
+            } => vec![map],
             _ => vec![],
         }
     }

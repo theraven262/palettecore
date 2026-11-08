@@ -12,9 +12,12 @@ use eframe::egui::{
     Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use recolor::batch::{check_batch_paths, list_files};
-use recolor::pipeline::{Kind, NodeError, Pipeline, Session, Value, run_pipeline};
+use recolor::pipeline::{
+    Kind, NodeError, Op, Output, OutputFormat, Pipeline, Session, Value, run_pipeline,
+};
 
 use crate::editor::{self, Choices};
+use crate::graph::{self, GraphAction, GraphState, NodeState};
 
 /// How often files are checked for changes
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -57,7 +60,17 @@ struct BatchJob {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(PartialEq)]
+enum View {
+    Graph,
+    Preview,
+}
+
 pub struct App {
+    view: View,
+    graph: GraphState,
+    /// A rename that failed, shown under the name field
+    rename_problem: Option<String>,
     pipeline_path: PathBuf,
     base_dir: PathBuf,
     /// Modification time and length of the pipeline file when last read or
@@ -102,6 +115,9 @@ impl App {
         let pipeline_path = std::path::absolute(&pipeline_path).unwrap_or(pipeline_path);
         let base_dir = pipeline_path.parent().map(Path::to_path_buf).unwrap_or_default();
         App {
+            view: View::Graph,
+            graph: GraphState::default(),
+            rename_problem: None,
             pipeline_path,
             base_dir: base_dir.clone(),
             pipeline_stamp: None,
@@ -262,24 +278,122 @@ impl App {
             .retain(|node, _| matches!(session.get_result(node), Some(Ok(_))));
     }
 
-    /// Replaces the settings of `node`; quick successive edits of the same
-    /// node are one undo step
-    fn apply_edit(&mut self, node: &str, op: recolor::pipeline::Op) {
+    /// Changes the pipeline as one undo step; quick successive changes with
+    /// the same `key` (a slider drag, moving a node) are merged
+    fn apply_change(&mut self, key: &str, change: impl FnOnce(&mut Pipeline)) {
         let Some(current) = self.pipeline.clone() else {
             return;
         };
+        let mut edited = current.clone();
+        change(&mut edited);
+        if edited == current {
+            return;
+        }
         let coalesce = self
             .last_edit
             .as_ref()
-            .is_some_and(|(last, time)| last == node && time.elapsed() < UNDO_COALESCE);
+            .is_some_and(|(last, time)| last == key && time.elapsed() < UNDO_COALESCE);
         if !coalesce {
-            self.undo.push(current.clone());
+            self.undo.push(current);
         }
         self.redo.clear();
-        self.last_edit = Some((node.to_string(), Instant::now()));
-        let mut edited = current;
-        edited.nodes[node] = op;
+        self.last_edit = Some((key.to_string(), Instant::now()));
         self.set_pipeline(edited);
+    }
+
+    fn apply_graph_action(&mut self, action: GraphAction) {
+        match action {
+            GraphAction::Select(node) => self.selected = Some(node),
+            GraphAction::Open(node) => {
+                self.selected = Some(node);
+                self.view = View::Preview;
+                self.fit_requested = true;
+            }
+            GraphAction::Move { node, position } => {
+                self.apply_change(&format!("move {node}"), |pipeline| {
+                    pipeline.layout.insert(node, position);
+                });
+            }
+            GraphAction::Connect {
+                node,
+                field,
+                source,
+            } => self.apply_change("connect", |pipeline| {
+                if let Some(op) = pipeline.nodes.get_mut(&node) {
+                    op.set_input(field, &source);
+                }
+            }),
+            GraphAction::Disconnect { node, field } => self.apply_change("disconnect", |pipeline| {
+                if let Some(op) = pipeline.nodes.get_mut(&node) {
+                    op.remove_input(field);
+                }
+            }),
+            GraphAction::Add {
+                type_name,
+                position,
+            } => self.add_node(type_name, position),
+            GraphAction::Duplicate(node) => {
+                let mut added = None;
+                self.apply_change("duplicate", |pipeline| {
+                    let Some(op) = pipeline.nodes.get(&node).cloned() else {
+                        return;
+                    };
+                    let (x, y) = pipeline.layout.get(&node).copied().unwrap_or_default();
+                    added = Some(pipeline.add_node(&node, op, (x + 30, y + 30)));
+                });
+                if added.is_some() {
+                    self.selected = added;
+                }
+            }
+            GraphAction::Delete(node) => self.delete_node(&node),
+            GraphAction::ToggleOutput(node) => self.apply_change("output", |pipeline| {
+                if pipeline.outputs.shift_remove(&node).is_none() {
+                    pipeline.outputs.insert(node.clone(), Output::Path(format!("{node}.png")));
+                }
+            }),
+        }
+    }
+
+    /// Adds a node with its inputs not connected
+    fn add_node(&mut self, type_name: &str, position: (i32, i32)) {
+        let range = self
+            .session
+            .get_palette()
+            .and_then(|palette| {
+                let ranges = palette.get_range_set();
+                ranges.get_range_ids().next().map(|range| ranges.get_range_name(range).to_string())
+            })
+            .unwrap_or_default();
+        let Some(op) = Op::create(type_name, "", "", &range) else {
+            return;
+        };
+        let mut added = None;
+        self.apply_change("add", |pipeline| {
+            added = Some(pipeline.add_node(&type_name.to_lowercase(), op, position));
+        });
+        self.selected = added;
+    }
+
+    fn delete_node(&mut self, node: &str) {
+        self.apply_change("delete", |pipeline| pipeline.remove_node(node));
+        if self.selected.as_deref() == Some(node) {
+            self.selected = None;
+        }
+    }
+
+    fn rename_node(&mut self, old: &str, new: &str) {
+        let mut result = Ok(());
+        self.apply_change("rename", |pipeline| result = pipeline.rename_node(old, new));
+        match result {
+            Ok(()) => {
+                self.rename_problem = None;
+                self.selected = Some(new.to_string());
+                if self.overlay.as_deref() == Some(old) {
+                    self.overlay = Some(new.to_string());
+                }
+            }
+            Err(problem) => self.rename_problem = Some(problem),
+        }
     }
 
     fn apply_undo(&mut self) {
@@ -436,6 +550,12 @@ impl App {
             self.apply_redo();
         } else if ctx.input_mut(|input| input.consume_shortcut(&UNDO)) {
             self.apply_undo();
+        }
+        if self.view == View::Graph
+            && ctx.input(|input| input.key_pressed(Key::Delete))
+            && let Some(node) = self.selected.clone()
+        {
+            self.delete_node(&node);
         }
     }
 
@@ -741,6 +861,9 @@ impl App {
             Some(Err(NodeError::Blocked { input })) => {
                 ui.weak(format!("waiting for \"{input}\""));
             }
+            Some(Err(error @ NodeError::Unconnected { .. })) => {
+                ui.weak(error.to_string());
+            }
             None => {
                 ui.weak("not evaluated");
             }
@@ -876,10 +999,27 @@ impl App {
         let Some(op) = pipeline.nodes.get(&node) else {
             return;
         };
-        ui.horizontal(|ui| {
-            ui.heading(&node);
-            ui.weak(op.get_name());
-        });
+        let mut name = node.clone();
+        let renamed = ui
+            .horizontal(|ui| {
+                let renamed = ui.push_id(&node, |ui| editor::edit_path(ui, "name", &mut name)).inner;
+                ui.weak(op.get_name());
+                renamed
+            })
+            .inner;
+        if let Some(problem) = &self.rename_problem {
+            ui.colored_label(ERROR_COLOR, problem);
+        }
+        if renamed {
+            self.rename_node(&node, &name);
+            return;
+        }
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let Some(op) = pipeline.nodes.get(&node) else {
+            return;
+        };
         let other_nodes = |kind: Kind| -> Vec<&str> {
             pipeline
                 .nodes
@@ -902,16 +1042,95 @@ impl App {
                 })
                 .unwrap_or_default(),
             colors: palette.map(|palette| palette.get_rgba8_colors()).unwrap_or_default(),
+            base_dir: &self.base_dir,
         };
         let mut edited = op.clone();
         // Ids of the form's widgets depend on the node, so state such as a
         // half-typed path does not move to another node
         let changed = ui.push_id(&node, |ui| editor::edit_op(ui, &mut edited, &choices)).inner;
         if changed && edited != *op {
-            self.apply_edit(&node, edited);
+            self.apply_change(&format!("settings {node}"), |pipeline| {
+                pipeline.nodes[node.as_str()] = edited;
+            });
         }
         ui.separator();
+        self.show_output_settings(ui, &node);
+        ui.separator();
         self.show_pixel(ui, &node);
+    }
+
+    /// Whether and where the node is written by Run and Batch
+    fn show_output_settings(&mut self, ui: &mut egui::Ui, node: &str) {
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let output = pipeline.outputs.get(node).cloned();
+        let mut enabled = output.is_some();
+        if ui.checkbox(&mut enabled, "write to a file").changed() {
+            self.apply_graph_action(GraphAction::ToggleOutput(node.to_string()));
+            return;
+        }
+        let Some(output) = output else {
+            return;
+        };
+        let mut path = output.get_path().to_string();
+        let mut format = match &output {
+            Output::Path(_) => OutputFormat::Auto,
+            Output::Detailed { format, .. } => *format,
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("path");
+            changed |= ui.push_id(node, |ui| editor::edit_path(ui, "output", &mut path)).inner;
+        });
+        ui.horizontal(|ui| {
+            ui.label("format");
+            for (value, label) in [
+                (OutputFormat::Auto, "auto"),
+                (OutputFormat::Indexed, "indexed"),
+                (OutputFormat::Rgba, "RGBA"),
+            ] {
+                changed |= ui.selectable_value(&mut format, value, label).changed();
+            }
+        })
+        .response
+        .on_hover_text("auto: indexed PNG unless the image has transparency");
+        if changed {
+            let output = match format {
+                OutputFormat::Auto => Output::Path(path),
+                format => Output::Detailed { path, format },
+            };
+            self.apply_change(&format!("output {node}"), |pipeline| {
+                pipeline.outputs.insert(node.to_string(), output);
+            });
+        }
+    }
+
+    fn show_graph(&mut self, ui: &mut egui::Ui) {
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let nodes: HashMap<String, NodeState> = pipeline
+            .nodes
+            .keys()
+            .map(|node| {
+                let state = match (self.session.get_result(node), self.textures.get(node)) {
+                    (Some(Ok(_)), Some(textures)) => NodeState::Ready {
+                        texture: textures.view.id(),
+                        width: textures.width,
+                        height: textures.height,
+                    },
+                    (Some(Err(NodeError::Failed(problem))), _) => NodeState::Failed(problem.clone()),
+                    (Some(Err(error @ NodeError::Unconnected { .. })), _) => NodeState::Waiting(Some(error.to_string())),
+                    _ => NodeState::Waiting(None),
+                };
+                (node.clone(), state)
+            })
+            .collect();
+        let actions = graph::show_graph(ui, &mut self.graph, pipeline, &nodes, self.selected.as_deref());
+        for action in actions {
+            self.apply_graph_action(action);
+        }
     }
 
     fn show_pixel(&self, ui: &mut egui::Ui, node: &str) {
@@ -1045,6 +1264,22 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.show_inspector(ui));
             });
-        egui::CentralPanel::default().show(ui, |ui| self.show_preview(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.view, View::Graph, "Graph");
+                ui.selectable_value(&mut self.view, View::Preview, "Preview");
+                if self.view == View::Graph {
+                    ui.separator();
+                    if ui.button("Fit").clicked() {
+                        self.graph.fit();
+                    }
+                    ui.weak("right-click to add · drag ports to connect · Delete removes · double-click previews");
+                }
+            });
+            match self.view {
+                View::Graph => self.show_graph(ui),
+                View::Preview => self.show_preview(ui),
+            }
+        });
     }
 }

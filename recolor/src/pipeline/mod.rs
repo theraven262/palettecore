@@ -1,3 +1,4 @@
+mod edit;
 mod format;
 mod graph;
 mod session;
@@ -8,7 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use format::{
-    Amount, Direction, Input, Kind, MirrorAxis, Op, Output, OutputFormat, PaletteSource, Pipeline,
+    Amount, Direction, Input, InputSlot, Kind, MapSource, MirrorAxis, OP_GROUPS, Op, Output, OutputFormat,
+    PaletteSource, Pipeline,
 };
 pub use graph::Structure;
 pub use session::{NodeError, NodeResult, Session, Value};
@@ -87,7 +89,9 @@ pub fn run_pipeline(
         .order
         .iter()
         .filter_map(|node| match session.get_result(node) {
-            Some(Err(NodeError::Failed(problem))) => Some(format!("node \"{node}\": {problem}")),
+            Some(Err(error @ (NodeError::Failed(_) | NodeError::Unconnected { .. }))) => {
+                Some(format!("node \"{node}\": {error}"))
+            }
             _ => None,
         })
         .collect();
@@ -117,6 +121,23 @@ pub fn format_problems(problems: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_are_pairs_or_paths() {
+        let pipeline = Pipeline::parse(
+            r#"Pipeline(palette: (image: "p", ranges: "r"), nodes: {
+                "a": Load(path: "x"),
+                "b": Remap(input: "a", map: [("Red", "Blue")]),
+                "c": Remap(input: "a", map: "swap.map"),
+            }, outputs: {})"#,
+        )
+        .unwrap();
+        assert!(matches!(&pipeline.nodes["b"], Op::Remap { map: format::MapSource::Pairs(pairs), .. } if pairs.len() == 1));
+        assert_eq!(pipeline.nodes["c"].get_file_templates(), ["swap.map"]);
+        let written = pipeline.create_text().unwrap();
+        assert!(written.contains(r#"map: [("Red", "Blue")]"#), "{written}");
+        assert_eq!(Pipeline::parse(&written).unwrap(), pipeline);
+    }
 
     #[test]
     fn written_pipelines_read_back_unchanged() {
