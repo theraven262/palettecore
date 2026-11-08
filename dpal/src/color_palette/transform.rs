@@ -127,6 +127,12 @@ impl Palette {
                 };
                 let real_lightness = op.compute_lightness(pixel.real_lightness, amount);
                 let range = self.resolve_target_range(pixel.range, selector);
+                // An operation that changes nothing keeps the index, which
+                // may differ from the lightness-nearest one (Load picks the
+                // Oklab-nearest color)
+                if real_lightness == pixel.real_lightness && range == pixel.range {
+                    return *pixel;
+                }
                 Pixel {
                     index: self.quantise_in_range(range, real_lightness),
                     range,
