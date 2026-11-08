@@ -38,6 +38,35 @@ impl Palette {
             .map_err(|error| fail_save(path, error.to_string()))
     }
 
+    /// The palette's colors as opaque 8-bit RGBA, by index
+    pub fn get_rgba8_colors(&self) -> Vec<[u8; 4]> {
+        let mut palette_image = Rgba32FImage::new(self.len() as u32, 1);
+        for position in 0..self.len() {
+            if let Ok(color) = self.get_color_of_index(&position.into()) {
+                palette_image.put_pixel(position as u32, 0, color.into());
+            }
+        }
+        DynamicImage::from(palette_image)
+            .into_rgba8()
+            .pixels()
+            .map(|pixel| pixel.0)
+            .collect()
+    }
+
+    /// 8-bit RGBA bytes of `image`, row by row, for display
+    pub fn create_rgba8(&self, image: &IndexedImage) -> Vec<u8> {
+        let colors = self.get_rgba8_colors();
+        image
+            .pixels
+            .iter()
+            .flat_map(|pixel| {
+                let [red, green, blue, _] = colors[pixel.index.get_position()];
+                let alpha = (pixel.alpha.clamp(0f32, 1f32) * 255f32).round() as u8;
+                [red, green, blue, alpha]
+            })
+            .collect()
+    }
+
     /// Saves in `format`, returning the format actually written
     pub fn save_image_as(
         &self,

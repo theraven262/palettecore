@@ -32,6 +32,10 @@ impl Mask {
     pub(crate) fn get(&self, position: usize) -> bool {
         self.inner[position]
     }
+    /// Whether each pixel is set, row by row
+    pub fn get_values(&self) -> &[bool] {
+        &self.inner
+    }
     pub fn get_width(&self) -> usize {
         self.width
     }
