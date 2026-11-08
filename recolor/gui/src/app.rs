@@ -3,13 +3,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Sense,
     Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use recolor::pipeline::{Kind, NodeError, Pipeline, Session, Value};
+use recolor::batch::{check_batch_paths, list_files};
+use recolor::pipeline::{Kind, NodeError, Pipeline, Session, Value, run_pipeline};
 
 use crate::editor::{self, Choices};
 
@@ -39,8 +42,24 @@ struct Textures {
     height: usize,
 }
 
+/// Progress of a batch run, shared with its thread
+#[derive(Default)]
+struct BatchProgress {
+    done: usize,
+    total: usize,
+    written: usize,
+    failures: Vec<String>,
+    finished: bool,
+}
+
+struct BatchJob {
+    progress: Arc<Mutex<BatchProgress>>,
+    cancel: Arc<AtomicBool>,
+}
+
 pub struct App {
     pipeline_path: PathBuf,
+    base_dir: PathBuf,
     /// Modification time and length of the pipeline file when last read or
     /// written
     pipeline_stamp: Option<(Option<SystemTime>, u64)>,
@@ -71,6 +90,11 @@ pub struct App {
     hovered: Option<(usize, usize)>,
     last_poll: Option<Instant>,
     title: String,
+    /// Result of the last Run: a summary or a problem
+    run_message: Option<Result<String, String>>,
+    batch_param: String,
+    batch_directory: String,
+    batch: Option<BatchJob>,
 }
 
 impl App {
@@ -79,6 +103,7 @@ impl App {
         let base_dir = pipeline_path.parent().map(Path::to_path_buf).unwrap_or_default();
         App {
             pipeline_path,
+            base_dir: base_dir.clone(),
             pipeline_stamp: None,
             pipeline: None,
             saved: None,
@@ -100,6 +125,10 @@ impl App {
             hovered: None,
             last_poll: None,
             title: String::new(),
+            run_message: None,
+            batch_param: String::new(),
+            batch_directory: String::new(),
+            batch: None,
         }
     }
 
@@ -171,6 +200,16 @@ impl App {
         for param in &pipeline.params {
             self.params.entry(param.clone()).or_default();
         }
+        if !pipeline.params.contains(&self.batch_param) {
+            // Usually the input; outputs then name files after it
+            self.batch_param = pipeline
+                .params
+                .iter()
+                .find(|param| param.as_str() == "input")
+                .or(pipeline.params.first())
+                .cloned()
+                .unwrap_or_default();
+        }
         if !self.selected.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
             self.selected = pipeline
                 .outputs
@@ -188,19 +227,26 @@ impl App {
         self.last_poll = None;
     }
 
-    fn evaluate(&mut self, ctx: &egui::Context) {
+    /// Parameters with values, as the pipeline declares them
+    fn get_params(&self) -> HashMap<String, String> {
         let Some(pipeline) = &self.pipeline else {
-            return;
+            return HashMap::new();
         };
-        if !self.problems.is_empty() {
-            return;
-        }
-        let params = self
-            .params
+        self.params
             .iter()
             .filter(|(name, value)| pipeline.params.contains(name) && !value.is_empty())
             .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
+            .collect()
+    }
+
+    fn evaluate(&mut self, ctx: &egui::Context) {
+        if !self.problems.is_empty() {
+            return;
+        }
+        let params = self.get_params();
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
         self.session.set_params(params);
         match self.session.evaluate(pipeline, &self.order) {
             Ok(recomputed) => {
@@ -276,6 +322,106 @@ impl App {
             }
             Err(problem) => self.save_problem = Some(problem),
         }
+    }
+
+    /// Writes the outputs from the results on screen
+    fn run_outputs(&mut self) {
+        self.run_message = Some(self.write_outputs());
+    }
+
+    fn write_outputs(&self) -> Result<String, String> {
+        let pipeline = self.pipeline.as_ref().ok_or("no pipeline is loaded")?;
+        if pipeline.outputs.is_empty() {
+            return Err("the pipeline has no outputs".to_string());
+        }
+        let mut problems = self.problems.clone();
+        problems.extend(pipeline.check_params(&self.get_params(), true));
+        for node in pipeline.outputs.keys() {
+            match self.session.get_result(node) {
+                Some(Ok(_)) => (),
+                Some(Err(error)) => problems.push(format!("output \"{node}\": {error}")),
+                None => problems.push(format!("output \"{node}\" was not evaluated")),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        let written = self.session.write_outputs(pipeline)?;
+        Ok(format!(
+            "wrote {}",
+            written
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
+
+    /// Runs the pipeline as edited once per file of the batch directory,
+    /// on another thread
+    fn start_batch(&mut self, ctx: &egui::Context) {
+        match self.prepare_batch() {
+            Ok((pipeline, structure, files, params)) => {
+                let progress = Arc::new(Mutex::new(BatchProgress {
+                    total: files.len(),
+                    ..Default::default()
+                }));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (shared, cancelled) = (Arc::clone(&progress), Arc::clone(&cancel));
+                let (param, base_dir, ctx) = (self.batch_param.clone(), self.base_dir.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    for file in files {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut params = params.clone();
+                        params.insert(param.clone(), file.display().to_string());
+                        let result = run_pipeline(&pipeline, &structure, &base_dir, params, &[]);
+                        let mut progress = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        progress.done += 1;
+                        match result {
+                            Ok(written) => progress.written += written.len(),
+                            Err(problem) => progress.failures.push(format!("{}: {problem}", file.display())),
+                        }
+                        drop(progress);
+                        ctx.request_repaint();
+                    }
+                    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).finished = true;
+                    ctx.request_repaint();
+                });
+                self.batch = Some(BatchJob { progress, cancel });
+                self.run_message = None;
+            }
+            Err(problem) => self.run_message = Some(Err(problem)),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_batch(
+        &self,
+    ) -> Result<(Pipeline, recolor::pipeline::Structure, Vec<PathBuf>, HashMap<String, String>), String> {
+        let pipeline = self.pipeline.clone().ok_or("no pipeline is loaded")?;
+        if pipeline.outputs.is_empty() {
+            return Err("the pipeline has no outputs".to_string());
+        }
+        let structure = pipeline
+            .check_structure(&[])
+            .map_err(|problems| problems.join("; "))?;
+        let param = &self.batch_param;
+        check_batch_paths(param, pipeline.outputs.values().map(|output| output.get_path()))?;
+        if self.batch_directory.is_empty() {
+            return Err("choose a directory to run over".to_string());
+        }
+        let files = list_files(&self.base_dir.join(&self.batch_directory))?;
+        let mut params = self.get_params();
+        params.remove(param);
+        let mut check = params.clone();
+        check.insert(param.clone(), String::new());
+        let problems = pipeline.check_params(&check, true);
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        Ok((pipeline, structure, files, params))
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -404,17 +550,22 @@ impl App {
             egui::Grid::new("params").num_columns(2).show(ui, |ui| {
                 for param in declared {
                     ui.label(&param);
-                    let value = self.params.entry(param).or_default();
-                    let edit = egui::TextEdit::singleline(value)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("path");
-                    if ui.add(edit).changed() {
-                        self.last_poll = None;
-                    }
+                    ui.horizontal(|ui| {
+                        let value = self.params.entry(param).or_default();
+                        let picked = show_path_pickers(ui, value, &self.base_dir);
+                        let edit = egui::TextEdit::singleline(value)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("path");
+                        if ui.add(edit).changed() || picked {
+                            self.last_poll = None;
+                        }
+                    });
                     ui.end_row();
                 }
             });
         }
+        ui.separator();
+        self.show_run(ui);
         for problem in self
             .problems
             .iter()
@@ -422,6 +573,99 @@ impl App {
             .chain(&self.save_problem)
         {
             ui.colored_label(ERROR_COLOR, problem);
+        }
+    }
+
+    /// Run and batch controls
+    fn show_run(&mut self, ui: &mut egui::Ui) {
+        let running = self.batch.as_ref().is_some_and(|job| {
+            !job.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).finished
+        });
+        let params: Vec<String> = self
+            .pipeline
+            .as_ref()
+            .map(|pipeline| pipeline.params.clone())
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!running, egui::Button::new("Run"))
+                .on_hover_text("write the outputs shown, as edited")
+                .clicked()
+            {
+                self.run_outputs();
+            }
+            ui.separator();
+            ui.label("Batch: run once per file, setting");
+            egui::ComboBox::from_id_salt("batch param")
+                .selected_text(self.batch_param.as_str())
+                .show_ui(ui, |ui| {
+                    for param in params {
+                        let label = param.clone();
+                        ui.selectable_value(&mut self.batch_param, param, label);
+                    }
+                });
+            ui.label("to each file in");
+            if ui.button("Folder…").clicked()
+                && let Some(folder) = create_dialog(&self.batch_directory, &self.base_dir).pick_folder()
+            {
+                self.batch_directory = folder.display().to_string();
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.batch_directory)
+                    .desired_width(240f32)
+                    .hint_text("directory"),
+            );
+            match running {
+                true => {
+                    if ui.button("Cancel").clicked()
+                        && let Some(job) = &self.batch
+                    {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                false => {
+                    if ui.button("Start").clicked() {
+                        self.start_batch(ui.ctx());
+                    }
+                }
+            }
+        });
+        if let Some(job) = &self.batch {
+            let progress = job.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fraction = match progress.total {
+                0 => 1f32,
+                total => progress.done as f32 / total as f32,
+            };
+            let state = match (progress.finished, job.cancel.load(Ordering::Relaxed)) {
+                (true, true) => "cancelled",
+                (true, false) => "finished",
+                (false, _) => "running",
+            };
+            ui.add(egui::ProgressBar::new(fraction).text(format!(
+                "{state}: {} of {} files, {} written, {} failed",
+                progress.done,
+                progress.total,
+                progress.written,
+                progress.failures.len()
+            )));
+            if !progress.failures.is_empty() {
+                egui::CollapsingHeader::new(format!("{} failed", progress.failures.len()))
+                    .id_salt("batch failures")
+                    .show(ui, |ui| {
+                        for failure in &progress.failures {
+                            ui.colored_label(ERROR_COLOR, failure);
+                        }
+                    });
+            }
+        }
+        match &self.run_message {
+            Some(Ok(message)) => {
+                ui.label(message);
+            }
+            Some(Err(problem)) => {
+                ui.colored_label(ERROR_COLOR, problem);
+            }
+            None => (),
         }
     }
 
@@ -721,6 +965,36 @@ impl App {
             let set = mask_value.get_values()[y * mask_value.get_width() + x];
             ui.label(format!("mask {mask}: {}", if set { "set" } else { "not set" }));
         }
+    }
+}
+
+/// A file dialog opening where `current` points, or at `base_dir`
+fn create_dialog(current: &str, base_dir: &Path) -> rfd::FileDialog {
+    let current = base_dir.join(current);
+    let directory = match current.is_dir() {
+        true => current,
+        false => current
+            .parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| base_dir.to_path_buf()),
+    };
+    rfd::FileDialog::new().set_directory(directory)
+}
+
+/// File and folder buttons filling `value`; returns whether it changed
+fn show_path_pickers(ui: &mut egui::Ui, value: &mut String, base_dir: &Path) -> bool {
+    let picked = match (ui.button("File…").clicked(), ui.button("Folder…").clicked()) {
+        (true, _) => create_dialog(value, base_dir).pick_file(),
+        (_, true) => create_dialog(value, base_dir).pick_folder(),
+        _ => None,
+    };
+    match picked {
+        Some(path) => {
+            *value = path.display().to_string();
+            true
+        }
+        None => false,
     }
 }
 

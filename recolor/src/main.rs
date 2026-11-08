@@ -11,6 +11,7 @@ use std::{
 };
 
 use recolor::args::{make_absolute, parse_pair};
+use recolor::batch::{check_batch_paths, list_files};
 use recolor::pipeline::{Dump, Pipeline, Structure, format_problems, run_pipeline};
 
 #[derive(Parser, Debug)]
@@ -55,16 +56,6 @@ enum Command {
         #[arg(short)]
         source_path: String,
     },
-}
-
-fn list_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)
-        .map_err(|error| format!("cannot read {}: {error}", directory.display()))?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_file())
-        .collect();
-    files.sort();
-    Ok(files)
 }
 
 /// Runs `task` for every item on its own thread, reporting failures;
@@ -153,20 +144,14 @@ fn run(
         return Ok(ExitCode::SUCCESS);
     };
 
-    // Every output must depend on the batch parameter, or runs would
-    // overwrite each other's results
-    let (whole, stem) = (format!("{{{batch_param}}}"), format!("{{{batch_param}_stem}}"));
-    let has_fixed_path = pipeline
-        .outputs
-        .values()
-        .map(|output| output.get_path())
-        .chain(dumps.iter().map(|dump| dump.path.as_str()))
-        .any(|path| !path.contains(&whole) && !path.contains(&stem));
-    if has_fixed_path {
-        return Err(format!(
-            "in batch mode every output and dump path must contain {whole} or {stem}"
-        ));
-    }
+    check_batch_paths(
+        &batch_param,
+        pipeline
+            .outputs
+            .values()
+            .map(|output| output.get_path())
+            .chain(dumps.iter().map(|dump| dump.path.as_str())),
+    )?;
     let files = list_files(&PathBuf::from(&directory))?;
     let failures = run_parallel(
         &files,
