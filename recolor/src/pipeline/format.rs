@@ -288,6 +288,32 @@ impl Op {
         }
     }
 
+    /// The node type as written in pipeline files
+    pub fn get_name(&self) -> &'static str {
+        match self {
+            Op::Load { .. } => "Load",
+            Op::Fill { .. } => "Fill",
+            Op::Gradient { .. } => "Gradient",
+            Op::Remap { .. } => "Remap",
+            Op::RemapBy { .. } => "RemapBy",
+            Op::Darken { .. } => "Darken",
+            Op::Brighten { .. } => "Brighten",
+            Op::Multiply { .. } => "Multiply",
+            Op::Invert { .. } => "Invert",
+            Op::StepMask { .. } => "StepMask",
+            Op::RangeMask { .. } => "RangeMask",
+            Op::Not { .. } => "Not",
+            Op::And { .. } => "And",
+            Op::Or { .. } => "Or",
+            Op::Combine { .. } => "Combine",
+            Op::ScaleInt { .. } => "ScaleInt",
+            Op::Crop { .. } => "Crop",
+            Op::Tile { .. } => "Tile",
+            Op::Mirror { .. } => "Mirror",
+            Op::Rotate { .. } => "Rotate",
+        }
+    }
+
     /// Path templates of files the node reads
     pub fn get_file_templates(&self) -> Vec<&str> {
         match self {

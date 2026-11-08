@@ -22,6 +22,18 @@ recolor remap -p <palette> -d <ranges> -r <map> -s <source dir> -t <target dir>
 - `validate` checks the structure, parameters, range names and maps without
   processing any images.
 
+## Live viewer
+
+```
+cargo run --release -p recolor-gui -- <pipeline.ron> [--set name=value]...
+```
+
+Shows every node's result and re-evaluates whenever the pipeline file, or an
+image, map or palette it reads, is saved. Only nodes affected by a change are
+recomputed. Parameters can be edited in the window. Point at a pixel to see
+its index, range and real lightness; masks of the same size can be drawn over
+an image.
+
 ## Layout
 
 ```ron
