@@ -1,0 +1,384 @@
+//! Forms for editing a node's settings; every function returns whether the
+//! value changed
+
+use std::ops::RangeInclusive;
+
+use eframe::egui::{self, Color32, Sense, SliderClamping, Vec2};
+use recolor::pipeline::{Amount, Direction, Input, MirrorAxis, Op};
+
+/// What the forms offer as choices
+pub struct Choices<'a> {
+    /// Nodes producing images, other than the edited node
+    pub images: Vec<&'a str>,
+    /// Nodes producing masks, other than the edited node
+    pub masks: Vec<&'a str>,
+    /// Range names of the palette
+    pub ranges: Vec<String>,
+    /// Palette colors by index
+    pub colors: Vec<[u8; 4]>,
+}
+
+pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
+    let mut changed = false;
+    egui::Grid::new("op")
+        .num_columns(2)
+        .spacing([8f32, 6f32])
+        .show(ui, |ui| {
+            let mut row = |ui: &mut egui::Ui, label: &str, edit: &mut dyn FnMut(&mut egui::Ui) -> bool| {
+                ui.label(label);
+                ui.vertical(|ui| changed |= edit(ui));
+                ui.end_row();
+            };
+            match op {
+                Op::Load { path } => row(ui, "path", &mut |ui| edit_path(ui, "path", path)),
+                Op::Fill {
+                    width,
+                    height,
+                    index,
+                } => {
+                    row(ui, "width", &mut |ui| edit_size(ui, width));
+                    row(ui, "height", &mut |ui| edit_size(ui, height));
+                    row(ui, "index", &mut |ui| edit_index(ui, index, &choices.colors));
+                }
+                Op::Gradient {
+                    width,
+                    height,
+                    range,
+                    from,
+                    to,
+                    direction,
+                } => {
+                    row(ui, "width", &mut |ui| edit_size(ui, width));
+                    row(ui, "height", &mut |ui| edit_size(ui, height));
+                    row(ui, "range", &mut |ui| edit_choice(ui, "range", range, &choices.ranges));
+                    row(ui, "from", &mut |ui| edit_fraction(ui, from, 0f32..=1f32));
+                    row(ui, "to", &mut |ui| edit_fraction(ui, to, 0f32..=1f32));
+                    row(ui, "direction", &mut |ui| edit_direction(ui, direction));
+                }
+                Op::Remap { input, map } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "map", &mut |ui| edit_path(ui, "map", map));
+                }
+                Op::RemapBy { input, by } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "by", &mut |ui| edit_input(ui, "by", by, &choices.images));
+                }
+                Op::Darken { input, amount } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "amount", &mut |ui| edit_amount(ui, amount, 0f32..=1f32, &choices.images));
+                }
+                Op::Brighten { input, amount } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "amount", &mut |ui| edit_amount(ui, amount, 0f32..=2f32, &choices.images));
+                }
+                Op::Multiply {
+                    input,
+                    by,
+                    strength,
+                } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "by", &mut |ui| edit_input(ui, "by", by, &choices.images));
+                    row(ui, "strength", &mut |ui| edit_fraction(ui, strength, 0f32..=1f32));
+                }
+                Op::Invert { input } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                }
+                Op::StepMask { input, lightness } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "lightness", &mut |ui| edit_fraction(ui, lightness, 0f32..=1f32));
+                }
+                Op::RangeMask { input, ranges } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "ranges", &mut |ui| edit_range_set(ui, ranges, &choices.ranges));
+                }
+                Op::Not { input } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.masks));
+                }
+                Op::And { input, with } | Op::Or { input, with } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.masks));
+                    row(ui, "with", &mut |ui| edit_input(ui, "with", with, &choices.masks));
+                }
+                Op::Combine { base, over, mask } => {
+                    row(ui, "base", &mut |ui| edit_node(ui, "base", base, &choices.images));
+                    row(ui, "over", &mut |ui| edit_input(ui, "over", over, &choices.images));
+                    row(ui, "mask", &mut |ui| edit_optional_mask(ui, mask, &choices.masks));
+                }
+                Op::ScaleInt { input, factor } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "factor", &mut |ui| {
+                        ui.add(egui::DragValue::new(factor).range(1..=16)).changed()
+                    });
+                }
+                Op::Crop {
+                    input,
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "x, y", &mut |ui| {
+                        ui.horizontal(|ui| {
+                            let x = ui.add(egui::DragValue::new(x)).changed();
+                            ui.add(egui::DragValue::new(y)).changed() | x
+                        })
+                        .inner
+                    });
+                    row(ui, "width", &mut |ui| edit_size(ui, width));
+                    row(ui, "height", &mut |ui| edit_size(ui, height));
+                }
+                Op::Tile {
+                    input,
+                    width,
+                    height,
+                    at,
+                } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "width", &mut |ui| edit_size(ui, width));
+                    row(ui, "height", &mut |ui| edit_size(ui, height));
+                    row(ui, "at", &mut |ui| edit_position(ui, at));
+                }
+                Op::Mirror { input, axis } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "axis", &mut |ui| {
+                        ui.horizontal(|ui| {
+                            let horizontal = ui
+                                .selectable_value(axis, MirrorAxis::Horizontal, "horizontal")
+                                .changed();
+                            ui.selectable_value(axis, MirrorAxis::Vertical, "vertical").changed()
+                                | horizontal
+                        })
+                        .inner
+                    });
+                }
+                Op::Rotate {
+                    input,
+                    quarter_turns,
+                } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "quarter turns", &mut |ui| {
+                        ui.add(egui::DragValue::new(quarter_turns).range(-3..=3))
+                            .on_hover_text("clockwise; negative turns counter-clockwise")
+                            .changed()
+                    });
+                }
+            }
+        });
+    changed
+}
+
+/// A choice among `options`; a value not among them (such as a node that
+/// no longer exists) stays selected until replaced
+fn edit_choice<T: AsRef<str>>(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[T]) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(value.as_str())
+        .width(160f32)
+        .show_ui(ui, |ui| {
+            for option in options {
+                let option = option.as_ref();
+                if ui.selectable_label(value == option, option).clicked() && value != option {
+                    *value = option.to_string();
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+fn edit_node(ui: &mut egui::Ui, id: &str, node: &mut String, nodes: &[&str]) -> bool {
+    edit_choice(ui, id, node, nodes)
+}
+
+/// A secondary input: node, position and wrapping. Written in the short
+/// form while the placement is the default
+fn edit_input(ui: &mut egui::Ui, id: &str, input: &mut Input, nodes: &[&str]) -> bool {
+    let placement = input.get_placement();
+    let mut node = input.get_node().to_string();
+    let mut at = (placement.x, placement.y);
+    let mut wrap = placement.wrap;
+    let mut changed = edit_node(ui, id, &mut node, nodes);
+    ui.horizontal(|ui| {
+        ui.weak("at");
+        changed |= edit_position(ui, &mut at);
+        changed |= ui
+            .checkbox(&mut wrap, "wrap")
+            .on_hover_text("repeat the input over the whole image")
+            .changed();
+    });
+    if changed {
+        *input = match (at, wrap) {
+            ((0, 0), true) => Input::Name(node),
+            _ => Input::Placed { node, at, wrap },
+        };
+    }
+    changed
+}
+
+fn edit_optional_mask(ui: &mut egui::Ui, mask: &mut Option<Input>, masks: &[&str]) -> bool {
+    let mut enabled = mask.is_some();
+    let toggle = ui
+        .add_enabled(!masks.is_empty() || enabled, egui::Checkbox::new(&mut enabled, "use a mask"))
+        .changed();
+    if toggle {
+        *mask = match enabled {
+            true => masks.first().map(|node| Input::Name(node.to_string())),
+            false => None,
+        };
+    }
+    match mask {
+        Some(input) => edit_input(ui, "mask", input, masks) | toggle,
+        None => toggle,
+    }
+}
+
+fn edit_position(ui: &mut egui::Ui, at: &mut (i64, i64)) -> bool {
+    let x = ui.add(egui::DragValue::new(&mut at.0).prefix("x ")).changed();
+    ui.add(egui::DragValue::new(&mut at.1).prefix("y ")).changed() | x
+}
+
+/// A constant, or read per pixel from another image's lightness
+fn edit_amount(
+    ui: &mut egui::Ui,
+    amount: &mut Amount,
+    range: RangeInclusive<f32>,
+    images: &[&str],
+) -> bool {
+    let mut changed = false;
+    let from_image = matches!(amount, Amount::From { .. });
+    ui.horizontal(|ui| {
+        if ui.selectable_label(!from_image, "constant").clicked() && from_image {
+            *amount = Amount::Constant(0.25);
+            changed = true;
+        }
+        let can_read = !images.is_empty();
+        if ui
+            .add_enabled(can_read, egui::Button::selectable(from_image, "from image"))
+            .clicked()
+            && !from_image
+        {
+            *amount = Amount::From {
+                from: Input::Name(images[0].to_string()),
+                scale: 1f32,
+            };
+            changed = true;
+        }
+    });
+    changed
+        | match amount {
+            Amount::Constant(value) => edit_fraction(ui, value, range),
+            Amount::From { from, scale } => {
+                let input = edit_input(ui, "from", from, images);
+                ui.horizontal(|ui| {
+                    ui.weak("scale");
+                    edit_fraction(ui, scale, 0f32..=2f32)
+                })
+                .inner
+                    | input
+            }
+        }
+}
+
+/// A slider; typing a value outside `range` is allowed
+fn edit_fraction(ui: &mut egui::Ui, value: &mut f32, range: RangeInclusive<f32>) -> bool {
+    ui.add(
+        egui::Slider::new(value, range)
+            .clamping(SliderClamping::Never)
+            .step_by(0.01)
+            .fixed_decimals(2),
+    )
+    .changed()
+}
+
+fn edit_size(ui: &mut egui::Ui, value: &mut usize) -> bool {
+    ui.add(egui::DragValue::new(value).range(1..=4096)).changed()
+}
+
+fn edit_direction(ui: &mut egui::Ui, direction: &mut Direction) -> bool {
+    ui.horizontal(|ui| {
+        let horizontal = ui
+            .selectable_value(direction, Direction::Horizontal, "horizontal")
+            .changed();
+        ui.selectable_value(direction, Direction::Vertical, "vertical").changed() | horizontal
+    })
+    .inner
+}
+
+/// Ranges as checkboxes, kept in palette order
+fn edit_range_set(ui: &mut egui::Ui, selected: &mut Vec<String>, ranges: &[String]) -> bool {
+    let mut changed = false;
+    for range in ranges {
+        let mut checked = selected.contains(range);
+        if ui.checkbox(&mut checked, range).changed() {
+            changed = true;
+        }
+        match checked {
+            true if !selected.contains(range) => selected.push(range.clone()),
+            false => selected.retain(|other| other != range),
+            true => (),
+        }
+    }
+    if changed {
+        selected.sort_by_key(|name| ranges.iter().position(|range| range == name));
+    }
+    changed
+}
+
+/// An index, with the palette to pick from
+fn edit_index(ui: &mut egui::Ui, index: &mut u32, colors: &[[u8; 4]]) -> bool {
+    let last = colors.len().saturating_sub(1) as u32;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.add(egui::DragValue::new(index).range(0..=last)).changed();
+        if let Some([red, green, blue, _]) = colors.get(*index as usize) {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(18f32), Sense::hover());
+            ui.painter().rect_filled(rect, 2f32, Color32::from_rgb(*red, *green, *blue));
+        }
+    });
+    ui.collapsing("palette", |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        for (row, chunk) in colors.chunks(16).enumerate() {
+            ui.horizontal(|ui| {
+                for (column, [red, green, blue, _]) in chunk.iter().enumerate() {
+                    let position = (row * 16 + column) as u32;
+                    let (rect, response) = ui.allocate_exact_size(Vec2::splat(12f32), Sense::click());
+                    ui.painter().rect_filled(rect, 0f32, Color32::from_rgb(*red, *green, *blue));
+                    if position == *index {
+                        ui.painter().rect_stroke(
+                            rect,
+                            0f32,
+                            egui::Stroke::new(2f32, Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if response.on_hover_text(format!("{position}")).clicked() && position != *index {
+                        *index = position;
+                        changed = true;
+                    }
+                }
+            });
+        }
+    });
+    changed
+}
+
+/// A path, applied when editing ends so half-typed paths are not loaded
+fn edit_path(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
+    let buffer_id = ui.scope_id().with(("path buffer", id));
+    let mut buffer = ui
+        .data(|data| data.get_temp::<String>(buffer_id))
+        .unwrap_or_else(|| value.clone());
+    let response = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(200f32));
+    let finished = response.lost_focus();
+    match response.has_focus() {
+        true => {
+            ui.data_mut(|data| data.insert_temp(buffer_id, buffer.clone()));
+        }
+        false => ui.data_mut(|data| data.remove::<String>(buffer_id)),
+    }
+    if finished && buffer != *value {
+        *value = buffer;
+        return true;
+    }
+    false
+}

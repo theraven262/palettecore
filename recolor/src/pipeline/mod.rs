@@ -22,6 +22,35 @@ impl Pipeline {
         Pipeline::parse(&text).map_err(|error| format!("cannot parse {}: {error}", path.display()))
     }
 
+    /// The pipeline as RON text, one line per node and output. Comments
+    /// are not kept
+    pub fn create_text(&self) -> Result<String, String> {
+        let config = ron::ser::PrettyConfig::new()
+            .depth_limit(2)
+            .compact_arrays(true)
+            .extensions(ron::extensions::Extensions::IMPLICIT_SOME);
+        let text = ron::ser::to_string_pretty(self, config).map_err(|error| error.to_string())?;
+        // Pipeline::parse enables the extension itself; files name their
+        // struct instead
+        let body = text
+            .lines()
+            .skip_while(|line| line.starts_with("#!"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(format!("Pipeline{body}\n"))
+    }
+
+    /// Like `create_text`, keeping the comment lines that open
+    /// `previous_text` (usually usage notes)
+    pub fn create_text_with_header(&self, previous_text: &str) -> Result<String, String> {
+        let header: String = previous_text
+            .lines()
+            .take_while(|line| line.trim_start().starts_with("//") || line.trim().is_empty())
+            .map(|line| format!("{line}\n"))
+            .collect();
+        Ok(format!("{}{}", header.trim_start(), self.create_text()?))
+    }
+
     pub fn parse(text: &str) -> Result<Pipeline, String> {
         // Optional fields take a bare value instead of Some(...)
         ron::Options::default()
@@ -83,4 +112,23 @@ pub fn format_problems(problems: &[String]) -> String {
         .iter()
         .map(|problem| format!("\n  - {problem}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_pipelines_read_back_unchanged() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines");
+        for name in ["blend.ron", "remap.ron"] {
+            let text = fs::read_to_string(dir.join(name)).unwrap();
+            let pipeline = Pipeline::parse(&text).unwrap();
+            let written = pipeline.create_text_with_header(&text).unwrap();
+            assert_eq!(Pipeline::parse(&written).unwrap(), pipeline, "{name}");
+            assert!(written.starts_with("//"), "{name} keeps its header");
+            // Writing is stable
+            assert_eq!(Pipeline::parse(&written).unwrap().create_text_with_header(&written).unwrap(), written);
+        }
+    }
 }

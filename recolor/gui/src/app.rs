@@ -1,22 +1,34 @@
-//! The viewer window: node list, preview with pixel inspector, parameters
+//! The editor window: node list, preview with pixel inspector, node
+//! settings, parameters
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions,
-    Vec2,
+    self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Sense,
+    Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use recolor::pipeline::{NodeError, Pipeline, Session, Value};
+use recolor::pipeline::{Kind, NodeError, Pipeline, Session, Value};
+
+use crate::editor::{self, Choices};
 
 /// How often files are checked for changes
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Edits of one node closer together than this are undone together, so a
+/// slider drag is one step
+const UNDO_COALESCE: Duration = Duration::from_millis(800);
 const THUMBNAIL_SIZE: f32 = 40f32;
 const MAX_ZOOM: usize = 64;
 /// Color of set mask pixels drawn over an image
 const OVERLAY_COLOR: [u8; 4] = [255, 0, 255, 120];
 const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
+const WARNING_COLOR: Color32 = Color32::from_rgb(230, 180, 80);
+
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+const REDO: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 
 /// GPU copies of a node's result
 struct Textures {
@@ -29,15 +41,25 @@ struct Textures {
 
 pub struct App {
     pipeline_path: PathBuf,
-    /// Modification time and length of the pipeline file when last read
+    /// Modification time and length of the pipeline file when last read or
+    /// written
     pipeline_stamp: Option<(Option<SystemTime>, u64)>,
-    /// The last pipeline that loaded without problems
+    /// The pipeline being edited
     pipeline: Option<Pipeline>,
+    /// The pipeline as the file holds it
+    saved: Option<Pipeline>,
+    /// Nodes in evaluation order while the structure is valid, file order
+    /// otherwise
     order: Vec<String>,
-    /// Problems of the pipeline file as it is now; the previous pipeline
-    /// stays on screen meanwhile
-    load_problems: Vec<String>,
+    /// Problems that stop evaluation; the last results stay on screen
+    problems: Vec<String>,
     evaluation_problem: Option<String>,
+    save_problem: Option<String>,
+    /// The file changed on disk while there were unsaved edits
+    external_change: bool,
+    undo: Vec<Pipeline>,
+    redo: Vec<Pipeline>,
+    last_edit: Option<(String, Instant)>,
     params: BTreeMap<String, String>,
     session: Session,
     textures: HashMap<String, Textures>,
@@ -48,6 +70,7 @@ pub struct App {
     /// Pixel under the pointer in the preview, from the previous frame
     hovered: Option<(usize, usize)>,
     last_poll: Option<Instant>,
+    title: String,
 }
 
 impl App {
@@ -58,9 +81,15 @@ impl App {
             pipeline_path,
             pipeline_stamp: None,
             pipeline: None,
+            saved: None,
             order: vec![],
-            load_problems: vec![],
+            problems: vec![],
             evaluation_problem: None,
+            save_problem: None,
+            external_change: false,
+            undo: vec![],
+            redo: vec![],
+            last_edit: None,
             params: params.into_iter().collect(),
             session: Session::new(&base_dir),
             textures: HashMap::new(),
@@ -70,7 +99,18 @@ impl App {
             fit_requested: true,
             hovered: None,
             last_poll: None,
+            title: String::new(),
         }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.pipeline != self.saved
+    }
+
+    fn get_stamp(&self) -> Option<(Option<SystemTime>, u64)> {
+        std::fs::metadata(&self.pipeline_path)
+            .ok()
+            .map(|metadata| (metadata.modified().ok(), metadata.len()))
     }
 
     /// Reloads the pipeline file when it changed and re-evaluates; the
@@ -85,51 +125,76 @@ impl App {
     }
 
     fn reload_if_changed(&mut self) {
-        let stamp = std::fs::metadata(&self.pipeline_path)
-            .ok()
-            .map(|metadata| (metadata.modified().ok(), metadata.len()));
+        let stamp = self.get_stamp();
         if stamp.is_some() && stamp == self.pipeline_stamp {
             return;
         }
         self.pipeline_stamp = stamp;
-        let pipeline = match Pipeline::load(&self.pipeline_path) {
-            Ok(pipeline) => pipeline,
-            Err(problem) => {
-                self.load_problems = vec![problem];
-                return;
+        if self.is_dirty() {
+            // Never discard edits silently
+            self.external_change = true;
+            return;
+        }
+        self.reload();
+    }
+
+    fn reload(&mut self) {
+        self.external_change = false;
+        match Pipeline::load(&self.pipeline_path) {
+            Ok(pipeline) => {
+                if let Some(current) = self.pipeline.take() {
+                    // A reload can be undone like an edit
+                    self.undo.push(current);
+                }
+                self.saved = Some(pipeline.clone());
+                self.set_pipeline(pipeline);
             }
-        };
+            // The pipeline in memory stays on screen
+            Err(problem) => self.problems = vec![problem],
+        }
+    }
+
+    /// Makes `pipeline` the edited one and checks its structure
+    fn set_pipeline(&mut self, pipeline: Pipeline) {
         // Every node is shown, not only those the outputs need
         let nodes: Vec<String> = pipeline.nodes.keys().cloned().collect();
         match pipeline.check_structure(&nodes) {
             Ok(structure) => {
                 self.order = structure.order;
-                for param in &pipeline.params {
-                    self.params.entry(param.clone()).or_default();
-                }
-                if !self.selected.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
-                    self.selected = pipeline
-                        .outputs
-                        .keys()
-                        .next()
-                        .or(self.order.last())
-                        .cloned();
-                    self.fit_requested = true;
-                }
-                if !self.overlay.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
-                    self.overlay = None;
-                }
-                self.pipeline = Some(pipeline);
-                self.load_problems.clear();
+                self.problems.clear();
             }
-            Err(problems) => self.load_problems = problems,
+            Err(problems) => {
+                self.order = nodes;
+                self.problems = problems;
+            }
         }
+        for param in &pipeline.params {
+            self.params.entry(param.clone()).or_default();
+        }
+        if !self.selected.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
+            self.selected = pipeline
+                .outputs
+                .keys()
+                .next()
+                .or(self.order.last())
+                .cloned();
+            self.fit_requested = true;
+        }
+        if !self.overlay.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
+            self.overlay = None;
+        }
+        self.pipeline = Some(pipeline);
+        // Evaluate on the next frame instead of waiting
+        self.last_poll = None;
     }
 
     fn evaluate(&mut self, ctx: &egui::Context) {
         let Some(pipeline) = &self.pipeline else {
             return;
         };
+        if !self.problems.is_empty() {
+            return;
+        }
         let params = self
             .params
             .iter()
@@ -149,6 +214,99 @@ impl App {
         let session = &self.session;
         self.textures
             .retain(|node, _| matches!(session.get_result(node), Some(Ok(_))));
+    }
+
+    /// Replaces the settings of `node`; quick successive edits of the same
+    /// node are one undo step
+    fn apply_edit(&mut self, node: &str, op: recolor::pipeline::Op) {
+        let Some(current) = self.pipeline.clone() else {
+            return;
+        };
+        let coalesce = self
+            .last_edit
+            .as_ref()
+            .is_some_and(|(last, time)| last == node && time.elapsed() < UNDO_COALESCE);
+        if !coalesce {
+            self.undo.push(current.clone());
+        }
+        self.redo.clear();
+        self.last_edit = Some((node.to_string(), Instant::now()));
+        let mut edited = current;
+        edited.nodes[node] = op;
+        self.set_pipeline(edited);
+    }
+
+    fn apply_undo(&mut self) {
+        if let Some(previous) = self.undo.pop() {
+            if let Some(current) = self.pipeline.take() {
+                self.redo.push(current);
+            }
+            self.last_edit = None;
+            self.set_pipeline(previous);
+        }
+    }
+
+    fn apply_redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            if let Some(current) = self.pipeline.take() {
+                self.undo.push(current);
+            }
+            self.last_edit = None;
+            self.set_pipeline(next);
+        }
+    }
+
+    fn save(&mut self) {
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let previous = std::fs::read_to_string(&self.pipeline_path).unwrap_or_default();
+        let result = pipeline
+            .create_text_with_header(&previous)
+            .and_then(|text| {
+                std::fs::write(&self.pipeline_path, text)
+                    .map_err(|error| format!("cannot write {}: {error}", self.pipeline_path.display()))
+            });
+        match result {
+            Ok(()) => {
+                self.saved = Some(pipeline.clone());
+                self.pipeline_stamp = self.get_stamp();
+                self.external_change = false;
+                self.save_problem = None;
+            }
+            Err(problem) => self.save_problem = Some(problem),
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|input| input.consume_shortcut(&SAVE)) {
+            self.save();
+        }
+        // Text fields have their own undo
+        if ctx.memory(|memory| memory.focused().is_some()) {
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_shortcut(&REDO)) {
+            self.apply_redo();
+        } else if ctx.input_mut(|input| input.consume_shortcut(&UNDO)) {
+            self.apply_undo();
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self
+            .pipeline_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let title = match self.is_dirty() {
+            true => format!("• {name} — recolor"),
+            false => format!("{name} — recolor"),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
     }
 
     fn update_textures(&mut self, ctx: &egui::Context, node: &str) {
@@ -200,12 +358,43 @@ impl App {
     fn show_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong(self.pipeline_path.display().to_string());
-            match (&self.pipeline, self.load_problems.is_empty()) {
-                (_, false) => ui.colored_label(ERROR_COLOR, "has problems; showing the last working version"),
-                (Some(pipeline), true) => ui.weak(format!("{} nodes", pipeline.nodes.len())),
-                (None, true) => ui.weak("loading"),
-            };
+            if self.is_dirty() {
+                ui.colored_label(WARNING_COLOR, "unsaved");
+            }
+            if ui
+                .add_enabled(self.is_dirty(), egui::Button::new("Save"))
+                .on_hover_text("Ctrl+S; comments inside the pipeline are not kept")
+                .clicked()
+            {
+                self.save();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                .on_hover_text("Ctrl+Z")
+                .clicked()
+            {
+                self.apply_undo();
+            }
+            if ui
+                .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                .on_hover_text("Ctrl+Shift+Z")
+                .clicked()
+            {
+                self.apply_redo();
+            }
         });
+        if self.external_change {
+            ui.horizontal(|ui| {
+                ui.colored_label(WARNING_COLOR, "The file changed on disk while you have unsaved edits.");
+                if ui.button("Load the file (discard my edits)").clicked() {
+                    self.reload();
+                }
+                if ui.button("Keep my edits").clicked() {
+                    self.external_change = false;
+                }
+            });
+        }
         let declared: Vec<String> = self
             .pipeline
             .as_ref()
@@ -220,14 +409,18 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .hint_text("path");
                     if ui.add(edit).changed() {
-                        // Evaluate on the next frame instead of waiting
                         self.last_poll = None;
                     }
                     ui.end_row();
                 }
             });
         }
-        for problem in self.load_problems.iter().chain(&self.evaluation_problem) {
+        for problem in self
+            .problems
+            .iter()
+            .chain(&self.evaluation_problem)
+            .chain(&self.save_problem)
+        {
             ui.colored_label(ERROR_COLOR, problem);
         }
     }
@@ -432,17 +625,52 @@ impl App {
         });
     }
 
-    fn show_inspector(&self, ui: &mut egui::Ui) {
-        let (Some(pipeline), Some(node)) = (&self.pipeline, &self.selected) else {
+    fn show_inspector(&mut self, ui: &mut egui::Ui) {
+        let (Some(pipeline), Some(node)) = (&self.pipeline, self.selected.clone()) else {
             return;
         };
-        let Some(op) = pipeline.nodes.get(node) else {
+        let Some(op) = pipeline.nodes.get(&node) else {
             return;
         };
-        ui.heading(node);
-        ui.label(RichText::new(format!("{op:#?}")).monospace().small());
+        ui.horizontal(|ui| {
+            ui.heading(&node);
+            ui.weak(op.get_name());
+        });
+        let other_nodes = |kind: Kind| -> Vec<&str> {
+            pipeline
+                .nodes
+                .iter()
+                .filter(|(name, other)| **name != node && other.get_output_kind() == kind)
+                .map(|(name, _)| name.as_str())
+                .collect()
+        };
+        let palette = self.session.get_palette();
+        let choices = Choices {
+            images: other_nodes(Kind::Image),
+            masks: other_nodes(Kind::Mask),
+            ranges: palette
+                .map(|palette| {
+                    let ranges = palette.get_range_set();
+                    ranges
+                        .get_range_ids()
+                        .map(|range| ranges.get_range_name(range).to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            colors: palette.map(|palette| palette.get_rgba8_colors()).unwrap_or_default(),
+        };
+        let mut edited = op.clone();
+        // Ids of the form's widgets depend on the node, so state such as a
+        // half-typed path does not move to another node
+        let changed = ui.push_id(&node, |ui| editor::edit_op(ui, &mut edited, &choices)).inner;
+        if changed && edited != *op {
+            self.apply_edit(&node, edited);
+        }
         ui.separator();
+        self.show_pixel(ui, &node);
+    }
 
+    fn show_pixel(&self, ui: &mut egui::Ui, node: &str) {
         let Some((x, y)) = self.hovered else {
             ui.weak("point at a pixel to inspect it");
             return;
@@ -524,7 +752,9 @@ fn paint_checkerboard(painter: &egui::Painter, rect: Rect) {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_shortcuts(ctx);
         self.poll(ctx);
+        self.update_title(ctx);
         // Keep polling files while idle
         ctx.request_repaint_after(POLL_INTERVAL);
     }
@@ -537,7 +767,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.show_nodes(ui));
         egui::Panel::right("inspector")
             .resizable(true)
-            .default_size(260f32)
+            .default_size(300f32)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.show_inspector(ui));
             });

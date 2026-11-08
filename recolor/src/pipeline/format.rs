@@ -1,33 +1,34 @@
 //! Pipeline file format; see pipelines/README.md for the reference
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use dpal::color_palette::{Axis, ImageFormat, Placement};
-use serde::Deserialize;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Pipeline {
     pub palette: PaletteSource,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<String>,
-    pub nodes: BTreeMap<String, Op>,
-    pub outputs: BTreeMap<String, Output>,
+    /// In file order
+    pub nodes: IndexMap<String, Op>,
+    pub outputs: IndexMap<String, Output>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PaletteSource {
     pub image: String,
     pub ranges: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Output {
     Path(String),
     Detailed {
         path: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         format: OutputFormat,
     },
 }
@@ -50,7 +51,7 @@ impl Output {
     }
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy)]
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     #[default]
     Auto,
@@ -59,15 +60,15 @@ pub enum OutputFormat {
 }
 
 /// A secondary input: a node name, or a node placed on the primary input
-#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum Input {
     Name(String),
     Placed {
         node: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         at: (i64, i64),
-        #[serde(default = "get_true")]
+        #[serde(default = "get_true", skip_serializing_if = "is_true")]
         wrap: bool,
     },
 }
@@ -76,8 +77,20 @@ fn get_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn get_one() -> f32 {
     1f32
+}
+
+fn is_one(value: &f32) -> bool {
+    *value == 1f32
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Input {
@@ -100,25 +113,25 @@ impl Input {
 
 /// Amount of a lightness operation: a constant, or `scale · L / 100` read
 /// per pixel from another image's real lightness
-#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum Amount {
     Constant(f32),
     From {
         from: Input,
-        #[serde(default = "get_one")]
+        #[serde(default = "get_one", skip_serializing_if = "is_one")]
         scale: f32,
     },
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq)]
 pub enum Direction {
     #[default]
     Horizontal,
     Vertical,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq)]
 pub enum MirrorAxis {
     Horizontal,
     Vertical,
@@ -135,7 +148,7 @@ impl From<MirrorAxis> for Axis {
 
 /// Nodes; the primary input (`input`, `base`) sets the output size,
 /// secondary inputs (`Input`) are placed on it and wrap unless told not to
-#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 pub enum Op {
     // Sources
     Load {
@@ -152,7 +165,7 @@ pub enum Op {
         range: String,
         from: f32,
         to: f32,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         direction: Direction,
     },
     // Ranges
@@ -177,7 +190,7 @@ pub enum Op {
         input: String,
         by: Input,
         /// 0 leaves the input unchanged, 1 multiplies fully
-        #[serde(default = "get_one")]
+        #[serde(default = "get_one", skip_serializing_if = "is_one")]
         strength: f32,
     },
     Invert {
@@ -207,7 +220,7 @@ pub enum Op {
     Combine {
         base: String,
         over: Input,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mask: Option<Input>,
     },
     // Geometry
@@ -226,7 +239,7 @@ pub enum Op {
         input: String,
         width: usize,
         height: usize,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         at: (i64, i64),
     },
     Mirror {

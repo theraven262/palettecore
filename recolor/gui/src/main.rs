@@ -2,6 +2,7 @@
 //! re-evaluates whenever the pipeline file or a file it reads changes
 
 mod app;
+mod editor;
 
 use std::path::PathBuf;
 
