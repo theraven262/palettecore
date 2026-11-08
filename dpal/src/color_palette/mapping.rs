@@ -5,6 +5,7 @@ use std::path::Path;
 use super::{Palette, PaletteIndex, RangeId, RangeSet};
 use crate::error::{MappingError, PaletteError};
 use crate::indexed_image::{IndexedImage, Pixel};
+use crate::placement::Placement;
 
 /// Source range to target range assignments, resolved against the ranges
 /// of both palettes when loaded
@@ -117,6 +118,37 @@ impl Palette {
 
     /// Moves pixels of each mapped range into its target range, quantising
     /// their real lightness there; unmapped pixels are left untouched
+    /// Moves every pixel into the range of the pixel of `guide` placed over
+    /// it, re-quantised from its real lightness. Pixels the guide doesn't
+    /// cover, or covers with a fully transparent pixel, are unchanged
+    pub fn remap_image_by(
+        &self,
+        image: &IndexedImage,
+        guide: &IndexedImage,
+        placement: Placement,
+    ) -> IndexedImage {
+        let pixels = image
+            .pixels
+            .iter()
+            .enumerate()
+            .map(|(position, pixel)| {
+                let (x, y) = (position % image.width, position / image.width);
+                match placement.locate(x, y, guide.width, guide.height) {
+                    Some(source) if guide.pixels[source].alpha > 0f32 => {
+                        let range = guide.pixels[source].range;
+                        Pixel {
+                            index: self.quantise_in_range(range, pixel.real_lightness),
+                            range,
+                            ..*pixel
+                        }
+                    }
+                    _ => *pixel,
+                }
+            })
+            .collect();
+        IndexedImage::create_from_pixels(image.width, image.height, pixels)
+    }
+
     pub fn remap_image(&self, image: &IndexedImage, mapping: &PaletteMapping) -> IndexedImage {
         let pixels = image
             .pixels
