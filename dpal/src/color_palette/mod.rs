@@ -184,6 +184,15 @@ impl Palette {
             .expect("palette has no colors")
     }
 
+    /// Middle of the lightness span of the colors `range` quantises to
+    pub(crate) fn get_range_middle(&self, range: RangeId) -> f32 {
+        let members = &self.members_by_lightness[range.get_position()];
+        match (members.first(), members.last()) {
+            (Some((darkest, _)), Some((lightest, _))) => (darkest + lightest) / 2f32,
+            _ => 50f32,
+        }
+    }
+
     /// Member of `range` nearest in perceived lightness; ties go to the darker
     pub fn quantise_in_range(&self, range: RangeId, lightness: f32) -> PaletteIndex {
         let members = &self.members_by_lightness[range.get_position()];

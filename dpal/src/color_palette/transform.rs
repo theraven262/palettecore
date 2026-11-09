@@ -6,7 +6,7 @@ use crate::placement::Placement;
 
 /// Lightness operations on real lightness L (unclamped, about 0..=100)
 /// with amount a
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LightnessOp {
     /// L · (1 − a)
     Darken,
@@ -16,15 +16,24 @@ pub enum LightnessOp {
     Multiply,
     /// 100 − L, ignoring a
     Invert,
+    /// P + (L − P) · (1 + a): spreads lightness away from the pivot P (0 to
+    /// 100), or pulls it in for negative a. Without a pivot, P is the
+    /// middle of the lightness span of the pixel's range
+    Contrast { pivot: Option<f32> },
 }
 
 impl LightnessOp {
-    fn compute_lightness(&self, lightness: f32, amount: f32) -> f32 {
+    /// `range_middle` is the middle lightness of the pixel's range
+    fn compute_lightness(&self, lightness: f32, amount: f32, range_middle: f32) -> f32 {
         match self {
             LightnessOp::Darken => lightness * (1f32 - amount),
             LightnessOp::Brighten => lightness * (1f32 + amount),
             LightnessOp::Multiply => lightness * amount,
             LightnessOp::Invert => 100f32 - lightness,
+            LightnessOp::Contrast { pivot } => {
+                let pivot = pivot.unwrap_or(range_middle);
+                pivot + (lightness - pivot) * (1f32 + amount)
+            }
         }
     }
 }
@@ -125,8 +134,9 @@ impl Palette {
                 let Some(amount) = amounts.get(position) else {
                     return *pixel;
                 };
-                let real_lightness = op.compute_lightness(pixel.real_lightness, amount);
                 let range = self.resolve_target_range(pixel.range, selector);
+                let real_lightness =
+                    op.compute_lightness(pixel.real_lightness, amount, self.get_range_middle(range));
                 // An operation that changes nothing keeps the index, which
                 // may differ from the lightness-nearest one (Load picks the
                 // Oklab-nearest color)
