@@ -217,6 +217,17 @@ pub fn show_graph(
                 }
             }
 
+            // An empty graph still has an area to fit
+            ui.expand_to_include_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(600f32, 400f32)));
+            if rects.is_empty() {
+                painter.text(
+                    Pos2::new(300f32, 200f32),
+                    egui::Align2::CENTER_CENTER,
+                    "Right-click to add a node",
+                    FontId::proportional(18f32),
+                    ui.visuals().weak_text_color(),
+                );
+            }
             for (node, rect) in &rects {
                 // Lets fitting find the graph's bounds
                 ui.expand_to_include_rect(rect.expand(20f32));

@@ -18,12 +18,10 @@ pub fn get_template_keys(template: &str) -> Result<Vec<&str>, String> {
 }
 
 /// The declared parameter a key refers to: `name` or `name_stem`
-pub fn get_param_of_key<'a>(key: &'a str, declared: &[String]) -> Option<&'a str> {
-    match declared.iter().any(|param| param == key) {
+pub fn get_param_of_key(key: &str, is_declared: impl Fn(&str) -> bool) -> Option<&str> {
+    match is_declared(key) {
         true => Some(key),
-        false => key
-            .strip_suffix("_stem")
-            .filter(|base| declared.iter().any(|param| param == base)),
+        false => key.strip_suffix("_stem").filter(|base| is_declared(base)),
     }
 }
 
@@ -65,8 +63,8 @@ mod tests {
         assert_eq!(expand_template("{input}", &params).unwrap(), "/a/b/WALL01.png");
         assert!(expand_template("{other}", &params).is_err());
         assert_eq!(get_template_keys("{a}/{b_stem}.png").unwrap(), vec!["a", "b_stem"]);
-        let declared = vec!["b".to_string()];
-        assert_eq!(get_param_of_key("b_stem", &declared), Some("b"));
-        assert_eq!(get_param_of_key("c", &declared), None);
+        let is_declared = |param: &str| param == "b";
+        assert_eq!(get_param_of_key("b_stem", is_declared), Some("b"));
+        assert_eq!(get_param_of_key("c", is_declared), None);
     }
 }

@@ -14,7 +14,7 @@ use dpal::color_palette::{
 };
 
 use super::format::{Amount, Direction, Input, MapSource, Op, Pipeline};
-use super::template::expand_template;
+use super::template::{expand_template, get_template_keys};
 
 pub enum Value {
     Image(IndexedImage),
@@ -30,6 +30,8 @@ pub enum NodeError {
     Blocked { input: String },
     /// A required input is not connected to any node
     Unconnected { field: &'static str },
+    /// A path of the node uses a parameter without a value
+    MissingParam { param: String },
 }
 
 impl fmt::Display for NodeError {
@@ -38,6 +40,7 @@ impl fmt::Display for NodeError {
             NodeError::Failed(problem) => write!(f, "{problem}"),
             NodeError::Blocked { input } => write!(f, "input \"{input}\" has no value"),
             NodeError::Unconnected { field } => write!(f, "input \"{field}\" is not connected"),
+            NodeError::MissingParam { param } => write!(f, "parameter {{{param}}} has no value"),
         }
     }
 }
@@ -212,6 +215,21 @@ impl Session {
         {
             return Err(NodeError::Unconnected { field: slot.field });
         }
+        let missing = op
+            .get_file_templates()
+            .into_iter()
+            .filter_map(|template| get_template_keys(template).ok())
+            .flatten()
+            .find(|key| {
+                let base = key.strip_suffix("_stem").unwrap_or(key);
+                !self.params.contains_key(*key) && !self.params.contains_key(base)
+            });
+        if let Some(key) = missing {
+            let param = key.strip_suffix("_stem").unwrap_or(key);
+            return Err(NodeError::MissingParam {
+                param: param.to_string(),
+            });
+        }
         let mut inputs = HashMap::new();
         for (input, _) in op.get_inputs() {
             match self.get_result(input) {
@@ -278,13 +296,13 @@ impl Pipeline {
         let mut problems = vec![];
         if require_all {
             self.params
-                .iter()
+                .keys()
                 .filter(|param| !params.contains_key(*param))
                 .for_each(|param| problems.push(format!("parameter \"{param}\" is not set")));
         }
         params
             .keys()
-            .filter(|param| !self.params.contains(param))
+            .filter(|param| !self.params.contains_key(*param))
             .for_each(|param| problems.push(format!("parameter \"{param}\" is not declared")));
         problems
     }
@@ -461,6 +479,17 @@ fn evaluate_op(
         Op::Brighten { input, amount } => {
             shift_lightness(input, LightnessOp::Brighten, get_amounts(input, amount)?)?
         }
+        Op::Contrast {
+            input,
+            amount,
+            pivot,
+        } => shift_lightness(
+            input,
+            LightnessOp::Contrast {
+                pivot: pivot.map(|pivot| pivot * 100f32),
+            },
+            get_amounts(input, amount)?,
+        )?,
         Op::Multiply {
             input,
             by,
@@ -701,6 +730,63 @@ mod tests {
         assert!(image.get_indices().iter().all(|index| (4..8).contains(&index.get_position())));
         assert!(matches!(session.get_result("bad"), Some(Err(NodeError::Failed(problem))) if problem.contains("Nope")));
         assert!(pipeline.check_resources(&dir, session.get_params()).iter().any(|problem| problem.contains("Nope")));
+    }
+
+    #[test]
+    fn contrast_pivots_on_the_range_middle_or_a_given_lightness() {
+        let dir = create_fixture("contrast");
+        let pipeline = parse(
+            r#"
+            "src": Load(path: "{input}"),
+            "flat": Contrast(input: "src", amount: -1.0),
+            "flat_low": Contrast(input: "src", amount: -1.0, pivot: 0.2),
+            "same": Contrast(input: "src", amount: 0.0),
+            "#,
+        );
+        let mut session = create_session(&dir, "texture.png");
+        evaluate(&mut session, &pipeline);
+        let get_lightness = |node: &str| -> Vec<f32> {
+            let Some(Ok(value)) = session.get_result(node) else {
+                panic!("{node} failed")
+            };
+            let Value::Image(image) = value.as_ref() else {
+                panic!()
+            };
+            image.get_pixels().iter().map(|pixel| pixel.get_real_lightness()).collect()
+        };
+        assert_eq!(get_lightness("same"), get_lightness("src"));
+        // Flattening leaves every pixel at the middle of its own range: dark
+        // grays the fixture quantises into Red get Red's middle
+        let Some(Ok(source)) = session.get_result("src") else {
+            panic!()
+        };
+        let Value::Image(source) = source.as_ref() else {
+            panic!()
+        };
+        let mut middles: HashMap<String, f32> = HashMap::new();
+        for (pixel, flat) in source.get_pixels().iter().zip(get_lightness("flat")) {
+            let range = format!("{:?}", pixel.get_range());
+            let middle = *middles.entry(range).or_insert(flat);
+            assert!((flat - middle).abs() < 1e-4, "{flat} vs {middle}");
+        }
+        assert_eq!(middles.len(), 2, "both ranges occur");
+        assert!(get_lightness("flat_low").iter().all(|lightness| (lightness - 20f32).abs() < 1e-4));
+    }
+
+    #[test]
+    fn paths_with_unset_parameters_wait_for_a_value() {
+        let dir = create_fixture("unset");
+        let pipeline = parse(r#""src": Load(path: "{input}"), "after": Invert(input: "src"),"#);
+        let mut session = Session::new(&dir);
+        evaluate(&mut session, &pipeline);
+        assert_eq!(
+            session.get_result("src").unwrap().as_ref().err(),
+            Some(&NodeError::MissingParam { param: "input".to_string() })
+        );
+        assert!(matches!(session.get_result("after"), Some(Err(NodeError::Blocked { .. }))));
+        session.set_params(HashMap::from([("input".to_string(), "texture.png".to_string())]));
+        evaluate(&mut session, &pipeline);
+        assert!(matches!(session.get_result("after"), Some(Ok(_))));
     }
 
     #[test]

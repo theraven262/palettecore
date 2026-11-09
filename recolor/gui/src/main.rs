@@ -1,7 +1,8 @@
-//! Live viewer for recolor pipelines: shows every node's result and
-//! re-evaluates whenever the pipeline file or a file it reads changes
+//! Editor for recolor pipelines: a node graph with live previews of every
+//! node's result
 
 mod app;
+mod document;
 mod editor;
 mod graph;
 
@@ -11,9 +12,10 @@ use clap::Parser;
 use recolor::args::{make_absolute, parse_pair};
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Live viewer for recolor pipelines")]
+#[command(version, about = "Editor for recolor pipelines")]
 struct Cli {
-    pipeline: PathBuf,
+    /// A pipeline to open; without one the window starts empty
+    pipeline: Option<PathBuf>,
     /// Sets a parameter: name=value (repeatable); editable in the window
     #[arg(long = "set", value_parser = parse_pair)]
     sets: Vec<(String, String)>,

@@ -12,8 +12,8 @@ recolor validate <pipeline.ron> [--set name=value]...
 recolor remap -p <palette> -d <ranges> -r <map> -s <source dir> -t <target dir>
 ```
 
-- `--set` fills a declared parameter. Values are paths relative to the working
-  directory.
+- `--set` fills a declared parameter, overriding a value saved in the
+  pipeline. Values are paths relative to the working directory.
 - `--batch input=dir` runs the pipeline once per file in `dir`, with `input` set
   to that file, in parallel. Every output path must then contain `{input}` or
   `{input_stem}`.
@@ -25,8 +25,13 @@ recolor remap -p <palette> -d <ranges> -r <map> -s <source dir> -t <target dir>
 ## Editor
 
 ```
-cargo run --release -p recolor-gui -- <pipeline.ron> [--set name=value]...
+cargo run --release -p recolor-gui [-- <pipeline.ron> [--set name=value]...]
 ```
+
+Starts empty, or with the given pipeline. **New…** asks where to save the
+pipeline first, since the paths it uses are relative to its file; then choose
+the palette image and ranges file in the header, add parameters there, and
+build the graph. **Open…** opens an existing pipeline (Ctrl+N, Ctrl+O).
 
 Shows every node's result and re-evaluates after every change; only nodes
 affected by a change are recomputed. Saving the pipeline file, or an image,
@@ -50,7 +55,7 @@ map or palette it reads, in another program updates the window too.
 ```ron
 Pipeline(
     palette: (image: "doom.png", ranges: "doom.ranges"),
-    params: ["input", "out"],
+    params: ["input", "out"],                  // or with values: {"input": "WALL01.png", "out": "out"}
     nodes: {
         "name": Op(...),
     },
@@ -64,6 +69,8 @@ Pipeline(
 - An optional `layout: { "node": (x, y) }` section holds node positions for
   the editor. Evaluation ignores it; nodes without a position are placed
   automatically.
+- Saved parameter values are defaults: relative ones are relative to the
+  pipeline file, and `--set` or a batch replaces them.
 - Paths are relative to the pipeline file and may use `{param}` and
   `{param_stem}` (the file name without directory or extension).
 - Only nodes needed by outputs or dumps are evaluated. Unused nodes produce a
@@ -120,6 +127,7 @@ operations.
 | **Lightness** | | |
 | `Darken` | `input, amount` | L · (1 − a) |
 | `Brighten` | `input, amount` | L · (1 + a) |
+| `Contrast` | `input, amount, pivot` (optional) | P + (L − P) · (1 + a): more contrast for positive a, less for negative, flat at −1. The pivot P is `pivot` (0–1) or, without it, the middle lightness of each pixel's range |
 | `Multiply` | `input, by, strength` (optional, default 1) | L · (1 − s · (1 − L_by / 100)): 1 is a full multiply, 0.5 half the effect, 0 none |
 | `Invert` | `input` | 100 − L |
 | **Masks** | | |

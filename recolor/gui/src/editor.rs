@@ -34,7 +34,22 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                 ui.end_row();
             };
             match op {
-                Op::Load { path } => row(ui, "path", &mut |ui| edit_path(ui, "path", path)),
+                Op::Load { path } => row(ui, "path", &mut |ui| {
+                    ui.horizontal(|ui| {
+                        let mut picked = false;
+                        if ui.button("File…").clicked()
+                            && let Some(file) = rfd::FileDialog::new()
+                                .set_directory(choices.base_dir)
+                                .add_filter("image", &["png", "bmp", "gif", "tga", "jpg"])
+                                .pick_file()
+                        {
+                            *path = get_relative_path(&file, choices.base_dir);
+                            picked = true;
+                        }
+                        edit_path(ui, "path", path) | picked
+                    })
+                    .inner
+                }),
                 Op::Fill {
                     width,
                     height,
@@ -74,6 +89,15 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                 Op::Brighten { input, amount } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
                     row(ui, "amount", &mut |ui| edit_amount(ui, amount, 0f32..=2f32, &choices.images));
+                }
+                Op::Contrast {
+                    input,
+                    amount,
+                    pivot,
+                } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "amount", &mut |ui| edit_amount(ui, amount, -1f32..=1f32, &choices.images));
+                    row(ui, "pivot", &mut |ui| edit_pivot(ui, pivot));
                 }
                 Op::Multiply {
                     input,
@@ -292,6 +316,35 @@ fn edit_amount(
         }
 }
 
+/// The lightness contrast spreads from: each pixel's range middle, or fixed
+fn edit_pivot(ui: &mut egui::Ui, pivot: &mut Option<f32>) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(pivot.is_none(), "range middle")
+            .on_hover_text("the middle lightness of each pixel's own range")
+            .clicked()
+            && pivot.is_some()
+        {
+            *pivot = None;
+            changed = true;
+        }
+        if ui
+            .selectable_label(pivot.is_some(), "fixed")
+            .on_hover_text("one lightness for the whole image")
+            .clicked()
+            && pivot.is_none()
+        {
+            *pivot = Some(0.5);
+            changed = true;
+        }
+    });
+    if let Some(value) = pivot {
+        changed |= edit_fraction(ui, value, 0f32..=1f32);
+    }
+    changed
+}
+
 /// A slider; typing a value outside `range` is allowed
 fn edit_fraction(ui: &mut egui::Ui, value: &mut f32, range: RangeInclusive<f32>) -> bool {
     ui.add(
@@ -469,7 +522,7 @@ fn edit_map(ui: &mut egui::Ui, map: &mut MapSource, choices: &Choices) -> bool {
 }
 
 /// `path` relative to `base_dir` when inside it, absolute otherwise
-fn get_relative_path(path: &Path, base_dir: &Path) -> String {
+pub fn get_relative_path(path: &Path, base_dir: &Path) -> String {
     path.strip_prefix(base_dir)
         .unwrap_or(path)
         .display()

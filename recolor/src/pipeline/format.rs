@@ -9,14 +9,55 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Pipeline {
     pub palette: PaletteSource,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub params: Vec<String>,
+    /// Declared parameters with their saved values, relative to the
+    /// pipeline file like other paths; an empty value is no value
+    #[serde(
+        default,
+        deserialize_with = "read_params",
+        serialize_with = "write_params",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub params: IndexMap<String, String>,
     /// In file order
     pub nodes: IndexMap<String, Op>,
     pub outputs: IndexMap<String, Output>,
     /// Node positions in editors; not used for evaluation
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub layout: IndexMap<String, (i32, i32)>,
+}
+
+/// Parameters as written: names only, or names with values
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredParams {
+    Names(Vec<String>),
+    Values(IndexMap<String, String>),
+}
+
+fn read_params<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<IndexMap<String, String>, D::Error> {
+    Ok(match StoredParams::deserialize(deserializer)? {
+        StoredParams::Names(names) => names.into_iter().map(|name| (name, String::new())).collect(),
+        StoredParams::Values(values) => values,
+    })
+}
+
+/// Names only while no parameter has a value
+fn write_params<S: serde::Serializer>(params: &IndexMap<String, String>, serializer: S) -> Result<S::Ok, S::Error> {
+    match params.values().all(String::is_empty) {
+        true => serializer.collect_seq(params.keys()),
+        false => params.serialize(serializer),
+    }
+}
+
+impl Pipeline {
+    /// Saved parameter values, without the empty ones
+    pub fn get_param_values(&self) -> std::collections::HashMap<String, String> {
+        self.params
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -198,6 +239,15 @@ pub enum Op {
         input: String,
         amount: Amount,
     },
+    /// Spreads lightness away from a pivot, or pulls it in for negative
+    /// amounts
+    Contrast {
+        input: String,
+        amount: Amount,
+        /// 0 to 1; without one, the middle of each pixel's range
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pivot: Option<f32>,
+    },
     Multiply {
         input: String,
         by: Input,
@@ -295,7 +345,7 @@ pub struct InputSlot<'a> {
 pub const OP_GROUPS: &[(&str, &[&str])] = &[
     ("Sources", &["Load", "Fill", "Gradient"]),
     ("Ranges", &["Remap", "RemapBy"]),
-    ("Lightness", &["Darken", "Brighten", "Multiply", "Invert"]),
+    ("Lightness", &["Darken", "Brighten", "Contrast", "Multiply", "Invert"]),
     ("Masks", &["StepMask", "RangeMask", "Not", "And", "Or"]),
     ("Composition", &["Combine"]),
     ("Geometry", &["ScaleInt", "Crop", "Tile", "Mirror", "Rotate"]),
@@ -336,6 +386,11 @@ impl Op {
             "Brighten" => Op::Brighten {
                 input: image,
                 amount: Amount::Constant(0.25),
+            },
+            "Contrast" => Op::Contrast {
+                input: image,
+                amount: Amount::Constant(0.3),
+                pivot: None,
             },
             "Multiply" => Op::Multiply {
                 by: Input::Name(image.clone()),
@@ -428,7 +483,9 @@ impl Op {
             | Op::Tile { input, .. }
             | Op::Mirror { input, .. }
             | Op::Rotate { input, .. } => vec![slot("input", input, Image)],
-            Op::Darken { input, amount } | Op::Brighten { input, amount } => {
+            Op::Darken { input, amount }
+            | Op::Brighten { input, amount }
+            | Op::Contrast { input, amount, .. } => {
                 vec![slot("input", input, Image), amount_slot(amount)]
             }
             Op::Multiply { input, by, .. } | Op::RemapBy { input, by } => {
@@ -470,6 +527,7 @@ impl Op {
                 | Op::Rotate { input, .. }
                 | Op::Darken { input, .. }
                 | Op::Brighten { input, .. }
+                | Op::Contrast { input, .. }
                 | Op::Multiply { input, .. }
                 | Op::RemapBy { input, .. }
                 | Op::Not { input }
@@ -478,7 +536,10 @@ impl Op {
                 "input",
             )
             | (Op::Combine { base: input, .. }, "base") => *input = node.to_string(),
-            (Op::Darken { amount, .. } | Op::Brighten { amount, .. }, "amount") => match amount {
+            (
+                Op::Darken { amount, .. } | Op::Brighten { amount, .. } | Op::Contrast { amount, .. },
+                "amount",
+            ) => match amount {
                 Amount::From { from, .. } => set_node(from),
                 Amount::Constant(_) => {
                     *amount = Amount::From {
@@ -507,8 +568,10 @@ impl Op {
             .iter()
             .any(|slot| slot.field == field && slot.node.is_some());
         match (self, field) {
-            (Op::Darken { amount, .. } | Op::Brighten { amount, .. }, "amount")
-                if matches!(amount, Amount::From { .. }) =>
+            (
+                Op::Darken { amount, .. } | Op::Brighten { amount, .. } | Op::Contrast { amount, .. },
+                "amount",
+            ) if matches!(amount, Amount::From { .. }) =>
             {
                 *amount = Amount::Constant(0.25);
                 true
@@ -546,7 +609,9 @@ impl Op {
             | Op::Tile { input, .. }
             | Op::Mirror { input, .. }
             | Op::Rotate { input, .. } => vec![(input, Image)],
-            Op::Darken { input, amount } | Op::Brighten { input, amount } => match amount {
+            Op::Darken { input, amount }
+            | Op::Brighten { input, amount }
+            | Op::Contrast { input, amount, .. } => match amount {
                 Amount::Constant(_) => vec![(input, Image)],
                 Amount::From { from, .. } => vec![(input, Image), (from.get_node(), Image)],
             },
@@ -575,6 +640,7 @@ impl Op {
             Op::RemapBy { .. } => "RemapBy",
             Op::Darken { .. } => "Darken",
             Op::Brighten { .. } => "Brighten",
+            Op::Contrast { .. } => "Contrast",
             Op::Multiply { .. } => "Multiply",
             Op::Invert { .. } => "Invert",
             Op::StepMask { .. } => "StepMask",

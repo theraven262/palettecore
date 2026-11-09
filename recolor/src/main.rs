@@ -4,7 +4,6 @@ use dpal::{
     color_palette::{Palette, PaletteError, PaletteMapping},
 };
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -139,10 +138,9 @@ fn run(
             path: make_absolute(&path),
         })
         .collect();
-    let params: HashMap<String, String> = sets
-        .into_iter()
-        .map(|(name, value)| (name, make_absolute(&value)))
-        .collect();
+    // Values saved in the pipeline, overridden from the command line
+    let mut params = pipeline.get_param_values();
+    params.extend(sets.into_iter().map(|(name, value)| (name, make_absolute(&value))));
 
     let Some((batch_param, directory)) = batch else {
         for path in run_pipeline(&pipeline, &structure, &base_dir, params, &dumps)? {
@@ -176,10 +174,9 @@ fn run(
 
 fn validate(pipeline_path: &Path, sets: Vec<(String, String)>) -> Result<ExitCode, String> {
     let (pipeline, structure) = load_pipeline(pipeline_path, &[])?;
-    let params: HashMap<String, String> = sets
-        .into_iter()
-        .map(|(name, value)| (name, make_absolute(&value)))
-        .collect();
+    // Values saved in the pipeline, overridden from the command line
+    let mut params = pipeline.get_param_values();
+    params.extend(sets.into_iter().map(|(name, value)| (name, make_absolute(&value))));
     let mut problems = pipeline.check_params(&params, false);
     if problems.is_empty() {
         problems = pipeline.check_resources(&get_base_dir(pipeline_path), &params);

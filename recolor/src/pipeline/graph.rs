@@ -61,7 +61,7 @@ impl Pipeline {
             match get_template_keys(template) {
                 Ok(keys) => keys
                     .iter()
-                    .filter(|key| get_param_of_key(key, &self.params).is_none())
+                    .filter(|key| get_param_of_key(key, |param| self.params.contains_key(param)).is_none())
                     .for_each(|key| {
                         problems.push(format!("{place}: {{{key}}} is not a declared parameter"))
                     }),

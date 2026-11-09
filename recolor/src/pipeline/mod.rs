@@ -89,7 +89,11 @@ pub fn run_pipeline(
         .order
         .iter()
         .filter_map(|node| match session.get_result(node) {
-            Some(Err(error @ (NodeError::Failed(_) | NodeError::Unconnected { .. }))) => {
+            Some(Err(
+                error @ (NodeError::Failed(_)
+                | NodeError::Unconnected { .. }
+                | NodeError::MissingParam { .. }),
+            )) => {
                 Some(format!("node \"{node}\": {error}"))
             }
             _ => None,
@@ -121,6 +125,21 @@ pub fn format_problems(problems: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameters_keep_their_values() {
+        let text = r#"Pipeline(palette: (image: "p", ranges: "r"), params: ["input", "out"], nodes: {}, outputs: {})"#;
+        let mut pipeline = Pipeline::parse(text).unwrap();
+        assert!(pipeline.get_param_values().is_empty());
+        // Without values, the list form is kept
+        assert!(pipeline.create_text().unwrap().contains(r#"params: ["input", "out"]"#));
+        pipeline.params["input"] = "textures/WALL01.png".to_string();
+        let written = pipeline.create_text().unwrap();
+        assert!(written.contains(r#"params: {"#), "{written}");
+        let read = Pipeline::parse(&written).unwrap();
+        assert_eq!(read, pipeline);
+        assert_eq!(read.get_param_values().len(), 1);
+    }
 
     #[test]
     fn maps_are_pairs_or_paths() {
