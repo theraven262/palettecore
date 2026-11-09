@@ -150,6 +150,35 @@ impl Palette {
         ))
     }
 
+    /// A `width`×`height` image of exact palette indices, row by row; None
+    /// is a fully transparent pixel
+    pub fn create_indexed_image(
+        &self,
+        width: usize,
+        height: usize,
+        indices: &[Option<PaletteIndex>],
+    ) -> Result<IndexedImage, PaletteError> {
+        if indices.len() != width * height {
+            return Err(ImageError::DimensionMismatch {
+                operation: "create_indexed_image",
+                expected: (width, height),
+                found: (indices.len(), 1),
+            }
+            .into());
+        }
+        let pixels = indices
+            .iter()
+            .map(|index| match index {
+                Some(index) => {
+                    self.get_color_of_index(index)?;
+                    Ok(self.create_pixel(*index, 1f32))
+                }
+                None => Ok(self.create_pixel(PaletteIndex::from(0usize), 0f32)),
+            })
+            .collect::<Result<Vec<_>, PaletteError>>()?;
+        Ok(IndexedImage::create_from_pixels(width, height, pixels))
+    }
+
     /// A `width`×`height` image of `range`, each pixel quantised from the
     /// real lightness `compute(x, y)`
     pub fn create_lightness_image(

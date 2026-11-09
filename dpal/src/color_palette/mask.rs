@@ -29,6 +29,23 @@ impl Mask {
             inner: vec![value; width * height],
         }
     }
+    /// A mask of `values`, row by row; there must be `width`×`height`
+    pub fn create_from_values(width: usize, height: usize, values: Vec<bool>) -> Result<Mask, PaletteError> {
+        if values.len() != width * height {
+            return Err(ImageError::DimensionMismatch {
+                operation: "create_from_values",
+                expected: (width, height),
+                found: (values.len(), 1),
+            }
+            .into());
+        }
+        Ok(Mask {
+            width,
+            height,
+            inner: values,
+        })
+    }
+
     pub(crate) fn get(&self, position: usize) -> bool {
         self.inner[position]
     }

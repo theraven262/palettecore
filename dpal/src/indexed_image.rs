@@ -111,7 +111,8 @@ impl IndexedImage {
     }
 
     /// Takes the pixels of `other`, placed on this image, wherever `mask`
-    /// is set and `other` covers the pixel; `mask` must match this image
+    /// is set and `other` covers the pixel with a pixel that is not fully
+    /// transparent; `mask` must match this image
     pub fn combine_at(
         mut self,
         other: &IndexedImage,
@@ -127,6 +128,7 @@ impl IndexedImage {
             .for_each(|(position, pixel)| {
                 if let Some(source) =
                     placement.locate(position % width, position / width, other.width, other.height)
+                    && other.pixels[source].alpha > 0f32
                 {
                     *pixel = other.pixels[source];
                 }

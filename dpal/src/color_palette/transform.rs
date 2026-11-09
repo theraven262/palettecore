@@ -65,6 +65,8 @@ impl Amounts {
             .map(|position| {
                 placement
                     .locate(position % width, position / width, source.width, source.height)
+                    // Fully transparent pixels have no effect
+                    .filter(|source_position| source.pixels[*source_position].alpha > 0f32)
                     .map(|source_position| {
                         scale * source.pixels[source_position].real_lightness / 100f32
                     })
