@@ -6,7 +6,7 @@ use std::path::Path;
 
 use eframe::egui::{self, Color32, Sense, SliderClamping, Vec2};
 use dpal::color_palette::PaletteMapping;
-use recolor::pipeline::{Amount, Direction, Input, MapSource, MirrorAxis, Op};
+use recolor::pipeline::{Amount, Direction, Input, MapSource, MirrorAxis, Op, PaintKind};
 
 /// What the forms offer as choices
 pub struct Choices<'a> {
@@ -20,6 +20,8 @@ pub struct Choices<'a> {
     pub colors: Vec<[u8; 4]>,
     /// Directory of the pipeline file, which paths are relative to
     pub base_dir: &'a Path,
+    /// Declared parameters
+    pub params: Vec<String>,
 }
 
 pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
@@ -50,6 +52,34 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                     })
                     .inner
                 }),
+                Op::Paint {
+                    path,
+                    kind,
+                    reference,
+                    width,
+                    height,
+                } => {
+                    row(ui, "kind", &mut |ui| {
+                        ui.horizontal(|ui| {
+                            let image = ui.selectable_value(kind, PaintKind::Image, "image").changed();
+                            ui.selectable_value(kind, PaintKind::Mask, "mask").changed() | image
+                        })
+                        .inner
+                    });
+                    row(ui, "one layer for", &mut |ui| edit_layer_scope(ui, path, &choices.params));
+                    row(ui, "layer file", &mut |ui| edit_path(ui, "layer", path));
+                    row(ui, "reference", &mut |ui| {
+                        let mut node = reference.clone().unwrap_or_default();
+                        let changed = edit_node(ui, "reference", &mut node, &choices.images);
+                        if changed {
+                            *reference = Some(node).filter(|node| !node.is_empty());
+                        }
+                        changed
+                    });
+                    let sized = reference.is_none();
+                    row(ui, "width", &mut |ui| ui.add_enabled_ui(sized, |ui| edit_size(ui, width)).inner);
+                    row(ui, "height", &mut |ui| ui.add_enabled_ui(sized, |ui| edit_size(ui, height)).inner);
+                }
                 Op::Fill {
                     width,
                     height,
@@ -519,6 +549,50 @@ fn edit_map(ui: &mut egui::Ui, map: &mut MapSource, choices: &Choices) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Whether a layer path names one layer for the pipeline or one per value
+/// of a parameter, through `_{param_stem}` before the extension
+fn edit_layer_scope(ui: &mut egui::Ui, path: &mut String, params: &[String]) -> bool {
+    let current = params.iter().find(|param| path.contains(&format!("{{{param}_stem}}")));
+    let label = |param: Option<&String>| match param {
+        Some(param) => format!("each {param}"),
+        None => "the pipeline".to_string(),
+    };
+    let mut chosen = current.cloned();
+    egui::ComboBox::from_id_salt("layer scope")
+        .selected_text(label(current))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut chosen, None, label(None));
+            for param in params {
+                ui.selectable_value(&mut chosen, Some(param.clone()), label(Some(param)));
+            }
+        })
+        .response
+        .on_hover_text("per texture layers are named after the parameter's file");
+    if chosen.as_ref() == current {
+        return false;
+    }
+    *path = create_layer_path(path, params, chosen.as_deref());
+    true
+}
+
+/// `path` without any `_{param_stem}`, then with the chosen one before the
+/// extension
+pub fn create_layer_path(path: &str, params: &[String], param: Option<&str>) -> String {
+    let mut stripped = path.to_string();
+    for other in params {
+        stripped = stripped.replace(&format!("_{{{other}_stem}}"), "");
+        stripped = stripped.replace(&format!("{{{other}_stem}}"), "");
+    }
+    let Some(param) = param else {
+        return stripped;
+    };
+    let (stem, extension) = match stripped.rsplit_once('.') {
+        Some((stem, extension)) if !extension.contains('/') => (stem.to_string(), format!(".{extension}")),
+        _ => (stripped.clone(), String::new()),
+    };
+    format!("{stem}_{{{param}_stem}}{extension}")
 }
 
 /// `path` relative to `base_dir` when inside it, absolute otherwise

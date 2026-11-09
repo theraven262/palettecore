@@ -13,11 +13,13 @@ use eframe::egui::{
 };
 use recolor::batch::{check_batch_paths, list_files};
 use recolor::pipeline::{
-    Kind, NodeError, Op, Output, OutputFormat, Pipeline, Session, Value, run_pipeline,
+    Kind, Layer, NodeError, Op, Output, OutputFormat, PaintKind, Pipeline, Session, Value,
+    run_pipeline,
 };
 
 use crate::editor::{self, Choices};
 use crate::graph::{self, GraphAction, GraphState, NodeState};
+use crate::paint::{self, Canvas, PaintAction, PaintState, Tool};
 
 /// How often files are checked for changes
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -60,6 +62,19 @@ struct BatchJob {
     cancel: Arc<AtomicBool>,
 }
 
+/// What an undo step restores
+enum UndoStep {
+    Pipeline(Box<Pipeline>),
+    /// A painted layer before a stroke, by absolute path
+    Layer { path: PathBuf, layer: Layer },
+}
+
+/// A layer being painted, not yet written unless `dirty` is unset
+struct EditedLayer {
+    layer: Layer,
+    dirty: bool,
+}
+
 #[derive(PartialEq)]
 enum View {
     Graph,
@@ -91,8 +106,11 @@ pub struct Document {
     save_problem: Option<String>,
     /// The file changed on disk while there were unsaved edits
     external_change: bool,
-    undo: Vec<Pipeline>,
-    redo: Vec<Pipeline>,
+    undo: Vec<UndoStep>,
+    redo: Vec<UndoStep>,
+    /// Layers being painted, by absolute path
+    layers: HashMap<PathBuf, EditedLayer>,
+    paint: PaintState,
     last_edit: Option<(String, Instant)>,
     /// Parameter values from the command line, applied to the pipeline
     /// once it loads
@@ -135,6 +153,8 @@ impl Document {
             external_change: false,
             undo: vec![],
             redo: vec![],
+            layers: HashMap::new(),
+            paint: PaintState::default(),
             last_edit: None,
             initial_params: params,
             session: Session::new(&base_dir),
@@ -154,7 +174,7 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.pipeline != self.saved
+        self.pipeline != self.saved || self.layers.values().any(|edited| edited.dirty)
     }
 
     fn get_stamp(&self) -> Option<(Option<SystemTime>, u64)> {
@@ -194,7 +214,7 @@ impl Document {
             Ok(pipeline) => {
                 if let Some(current) = self.pipeline.take() {
                     // A reload can be undone like an edit
-                    self.undo.push(current);
+                    self.undo.push(UndoStep::Pipeline(Box::new(current)));
                 }
                 self.saved = Some(pipeline.clone());
                 let mut pipeline = pipeline;
@@ -321,7 +341,7 @@ impl Document {
             .as_ref()
             .is_some_and(|(last, time)| last == key && time.elapsed() < UNDO_COALESCE);
         if !coalesce {
-            self.undo.push(current);
+            self.undo.push(UndoStep::Pipeline(Box::new(current)));
         }
         self.redo.clear();
         self.last_edit = Some((key.to_string(), Instant::now()));
@@ -396,7 +416,14 @@ impl Document {
         };
         let mut added = None;
         self.apply_change("add", |pipeline| {
-            added = Some(pipeline.add_node(&type_name.to_lowercase(), op, position));
+            let name = pipeline.add_node(&type_name.to_lowercase(), op, position);
+            // A layer per texture when there is an input to name it after
+            if let Some(Op::Paint { path, .. }) = pipeline.nodes.get_mut(&name) {
+                let params: Vec<String> = pipeline.params.keys().cloned().collect();
+                let per = params.iter().any(|param| param == "input").then_some("input");
+                *path = editor::create_layer_path(&format!("paint/{name}.png"), &params, per);
+            }
+            added = Some(name);
         });
         self.selected = added;
     }
@@ -424,23 +451,60 @@ impl Document {
     }
 
     fn apply_undo(&mut self) {
-        if let Some(previous) = self.undo.pop() {
-            if let Some(current) = self.pipeline.take() {
-                self.redo.push(current);
-            }
-            self.last_edit = None;
-            self.set_pipeline(previous);
+        if let Some(step) = self.undo.pop()
+            && let Some(inverse) = self.apply_step(step)
+        {
+            self.redo.push(inverse);
         }
     }
 
     fn apply_redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
-            if let Some(current) = self.pipeline.take() {
-                self.undo.push(current);
-            }
-            self.last_edit = None;
-            self.set_pipeline(next);
+        if let Some(step) = self.redo.pop()
+            && let Some(inverse) = self.apply_step(step)
+        {
+            self.undo.push(inverse);
         }
+    }
+
+    /// Restores a step, returning the step that restores the state before
+    fn apply_step(&mut self, step: UndoStep) -> Option<UndoStep> {
+        self.last_edit = None;
+        match step {
+            UndoStep::Pipeline(pipeline) => {
+                let current = self.pipeline.take();
+                self.set_pipeline(*pipeline);
+                current.map(|current| UndoStep::Pipeline(Box::new(current)))
+            }
+            UndoStep::Layer { path, layer } => {
+                // After saving, the current layer is in its file
+                let current = self.get_layer(&path, layer.get_width(), layer.get_height()).clone();
+                self.set_layer(path.clone(), layer);
+                Some(UndoStep::Layer { path, layer: current })
+            }
+        }
+    }
+
+    /// The layer at `path` for painting on a `width`×`height` canvas: as
+    /// edited, as in its file, or empty
+    fn get_layer(&mut self, path: &Path, width: usize, height: usize) -> &mut Layer {
+        let edited = self.layers.entry(path.to_path_buf()).or_insert_with(|| {
+            let layer = match path.exists() {
+                true => Layer::load(path).unwrap_or_else(|_| Layer::create_empty(width, height)),
+                false => Layer::create_empty(width, height),
+            };
+            EditedLayer { layer, dirty: false }
+        });
+        if (edited.layer.get_width(), edited.layer.get_height()) != (width, height) {
+            edited.layer = edited.layer.create_resized(width, height);
+        }
+        &mut edited.layer
+    }
+
+    /// Replaces a painted layer and shows it right away
+    fn set_layer(&mut self, path: PathBuf, layer: Layer) {
+        self.session.set_layer(path.clone(), Arc::new(layer.clone()));
+        self.layers.insert(path, EditedLayer { layer, dirty: true });
+        self.last_poll = None;
     }
 
     /// Saves the pipeline; returns whether it worked
@@ -455,8 +519,21 @@ impl Document {
                 std::fs::write(&self.pipeline_path, text)
                     .map_err(|error| format!("cannot write {}: {error}", self.pipeline_path.display()))
             });
+        // Layers nobody painted on that have no file yet stay without one
+        let result = result.and_then(|()| {
+            self.layers
+                .iter()
+                .filter(|(path, edited)| edited.dirty && !(edited.layer.is_empty() && !path.exists()))
+                .try_for_each(|(path, edited)| edited.layer.save(path))
+        });
         match result {
             Ok(()) => {
+                // Saved layers are read from their files again, so edits in
+                // other programs show
+                for path in self.layers.keys() {
+                    self.session.remove_layer(path);
+                }
+                self.layers.clear();
                 self.saved = Some(pipeline.clone());
                 self.pipeline_stamp = self.get_stamp();
                 self.external_change = false;
@@ -582,6 +659,13 @@ impl Document {
             self.apply_redo();
         } else if ctx.input_mut(|input| input.consume_shortcut(&UNDO)) {
             self.apply_undo();
+        }
+        if self.view == View::Preview {
+            for (key, tool) in [(Key::B, Tool::Pencil), (Key::E, Tool::Eraser), (Key::I, Tool::Picker)] {
+                if ctx.input(|input| input.key_pressed(key)) {
+                    self.paint.tool = tool;
+                }
+            }
         }
         if self.view == View::Graph
             && ctx.input(|input| input.key_pressed(Key::Delete))
@@ -996,6 +1080,10 @@ impl Document {
             }
             _ => (),
         }
+        if let Some(Op::Paint { .. }) = self.pipeline.as_ref().and_then(|pipeline| pipeline.nodes.get(&node)) {
+            self.show_paint_canvas(ui, &node);
+            return;
+        }
         let Some(textures) = self.textures.get(&node) else {
             ui.weak("no result yet");
             return;
@@ -1056,6 +1144,197 @@ impl Document {
         });
         self.hovered = hovered;
         self.zoom = self.zoom.saturating_add_signed(zoom_step).clamp(1, MAX_ZOOM);
+    }
+
+    /// The preview of a Paint node: a canvas painting its layer
+    fn show_paint_canvas(&mut self, ui: &mut egui::Ui, node: &str) {
+        let Some(Op::Paint {
+            path, kind, reference, ..
+        }) = self.pipeline.as_ref().and_then(|pipeline| pipeline.nodes.get(node)).cloned()
+        else {
+            return;
+        };
+        if path.is_empty() {
+            ui.weak("Set a layer file in the inspector to paint.");
+            return;
+        }
+        let layer_path = match self.session.expand_path(&path) {
+            Ok(layer_path) => layer_path,
+            Err(problem) => {
+                ui.colored_label(ERROR_COLOR, problem);
+                return;
+            }
+        };
+        let Some(textures) = self.textures.get(node) else {
+            ui.weak("no result yet");
+            return;
+        };
+        let (width, height) = (textures.width, textures.height);
+        self.show_paint_toolbar(ui, node, kind, width, height);
+        let available = ui.available_size();
+        if self.fit_requested {
+            let fit = (available.x / width as f32).min(available.y / height as f32).floor();
+            self.zoom = (fit as usize).clamp(1, MAX_ZOOM);
+            self.fit_requested = false;
+        }
+
+        let same_size = |other: &&Textures| other.width == width && other.height == height;
+        let reference = reference.filter(|reference| !reference.is_empty());
+        let viewed = self.paint.view.clone().filter(|view| self.textures.get(view).is_some_and(|other| same_size(&other)));
+        let textures = &self.textures[node];
+        let layer_texture = match kind {
+            PaintKind::Image => Some(&textures.view),
+            PaintKind::Mask => textures.overlay.as_ref(),
+        };
+        let shown: Vec<&TextureHandle> = match &viewed {
+            Some(view) => vec![&self.textures[view].view],
+            None => reference
+                .as_ref()
+                .and_then(|reference| self.textures.get(reference))
+                .filter(same_size)
+                .map(|reference| &reference.view)
+                .into_iter()
+                .chain(layer_texture)
+                .collect(),
+        };
+        // The picker takes what is shown: the viewed result, the reference,
+        // or the layer
+        let source = viewed.clone().or(reference.clone()).unwrap_or(node.to_string());
+        let session = &self.session;
+        let pick = |x: usize, y: usize| -> Option<u8> {
+            match session.get_result(&source) {
+                Some(Ok(value)) => match value.as_ref() {
+                    Value::Image(image) => {
+                        let pixel = image.get_pixels().get(y * image.get_width() + x)?;
+                        (pixel.get_alpha() > 0f32).then(|| pixel.get_index().get_position() as u8)
+                    }
+                    Value::Mask(_) => None,
+                },
+                _ => None,
+            }
+        };
+        let canvas = Canvas {
+            width,
+            height,
+            zoom: self.zoom,
+            textures: shown,
+            pencil_value: match kind {
+                PaintKind::Image => self.paint.index,
+                PaintKind::Mask => 255,
+            },
+            pick: &pick,
+        };
+        let (actions, hovered) = paint::show_canvas(ui, &mut self.paint, &canvas);
+        self.hovered = hovered;
+        for action in actions {
+            match action {
+                PaintAction::Begin => {
+                    let before = self.get_layer(&layer_path, width, height).clone();
+                    self.undo.push(UndoStep::Layer {
+                        path: layer_path.clone(),
+                        layer: before,
+                    });
+                    self.redo.clear();
+                    self.last_edit = None;
+                }
+                PaintAction::Paint { pixels, value } => {
+                    let mut layer = self.get_layer(&layer_path, width, height).clone();
+                    for (x, y) in pixels {
+                        layer.set(x, y, value);
+                    }
+                    self.set_layer(layer_path.clone(), layer);
+                }
+                PaintAction::Pick(index) => {
+                    self.paint.index = index;
+                    self.paint.tool = Tool::Pencil;
+                }
+            }
+        }
+    }
+
+    fn show_paint_toolbar(&mut self, ui: &mut egui::Ui, node: &str, kind: PaintKind, width: usize, height: usize) {
+        let colors = self.session.get_palette().map(|palette| palette.get_rgba8_colors()).unwrap_or_default();
+        let get_range_name = |index: usize| -> String {
+            self.session
+                .get_palette()
+                .map(|palette| {
+                    let ranges = palette.get_range_set();
+                    ranges.get_range_name(ranges.get_core_range(index.into())).to_string()
+                })
+                .unwrap_or_default()
+        };
+        // Results of the same size can be shown while painting
+        let views: Vec<String> = self
+            .order
+            .iter()
+            .filter(|other| other.as_str() != node)
+            .filter(|other| {
+                self.textures.get(*other).is_some_and(|textures| {
+                    textures.overlay.is_none() && textures.width == width && textures.height == height
+                })
+            })
+            .cloned()
+            .collect();
+        ui.horizontal(|ui| {
+            if ui.button("−").clicked() {
+                self.zoom = self.zoom.saturating_sub(1).max(1);
+            }
+            ui.label(format!("{}×", self.zoom));
+            if ui.button("+").clicked() {
+                self.zoom = (self.zoom + 1).min(MAX_ZOOM);
+            }
+            if ui.button("Fit").clicked() {
+                self.fit_requested = true;
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.paint.tool, Tool::Pencil, "Pencil").on_hover_text("B; the right button erases");
+            ui.selectable_value(&mut self.paint.tool, Tool::Eraser, "Eraser").on_hover_text("E");
+            if kind == PaintKind::Image {
+                ui.selectable_value(&mut self.paint.tool, Tool::Picker, "Picker")
+                    .on_hover_text("I: take the index shown under the pointer");
+                ui.separator();
+                let index = self.paint.index as usize;
+                if let Some([red, green, blue, _]) = colors.get(index) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18f32), Sense::hover());
+                    ui.painter().rect_filled(rect, 2f32, Color32::from_rgb(*red, *green, *blue));
+                }
+                ui.menu_button(format!("{index} · {}", get_range_name(index)), |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    for (row, chunk) in colors.chunks(16).enumerate() {
+                        ui.horizontal(|ui| {
+                            for (column, [red, green, blue, _]) in chunk.iter().enumerate() {
+                                let position = row * 16 + column;
+                                let (rect, response) = ui.allocate_exact_size(Vec2::splat(16f32), Sense::click());
+                                ui.painter().rect_filled(rect, 0f32, Color32::from_rgb(*red, *green, *blue));
+                                if position == index {
+                                    ui.painter().rect_stroke(rect, 0f32, Stroke::new(2f32, Color32::WHITE), egui::StrokeKind::Inside);
+                                }
+                                if response.on_hover_text(format!("{position} · {}", get_range_name(position))).clicked() {
+                                    self.paint.index = position as u8;
+                                    self.paint.tool = Tool::Pencil;
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            ui.separator();
+            egui::ComboBox::from_id_salt("paint view")
+                .selected_text(match &self.paint.view {
+                    Some(view) => format!("show: {view}"),
+                    None => "show: layer".to_string(),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.paint.view, None, "layer over its reference");
+                    for view in views {
+                        let label = format!("result of {view}");
+                        ui.selectable_value(&mut self.paint.view, Some(view), label);
+                    }
+                })
+                .response
+                .on_hover_text("paint while watching a result the layer feeds");
+        });
     }
 
     fn show_preview_toolbar(&mut self, ui: &mut egui::Ui, node: &str, width: usize, height: usize) {
@@ -1156,6 +1435,7 @@ impl Document {
                 .unwrap_or_default(),
             colors: palette.map(|palette| palette.get_rgba8_colors()).unwrap_or_default(),
             base_dir: &self.base_dir,
+            params: pipeline.params.keys().cloned().collect(),
         };
         let mut edited = op.clone();
         // Ids of the form's widgets depend on the node, so state such as a
@@ -1338,7 +1618,7 @@ fn paint_texture(painter: &egui::Painter, texture: &TextureHandle, rect: Rect) {
 }
 
 /// Shows transparency
-fn paint_checkerboard(painter: &egui::Painter, rect: Rect) {
+pub fn paint_checkerboard(painter: &egui::Painter, rect: Rect) {
     const CELL: f32 = 8f32;
     painter.rect_filled(rect, 0f32, Color32::from_gray(90));
     let visible = rect.intersect(painter.clip_rect());

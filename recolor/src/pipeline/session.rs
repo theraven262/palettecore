@@ -13,7 +13,8 @@ use dpal::color_palette::{
     PaletteIndex, PaletteMapping, PaletteRangeName, RangeId, RangeSelector,
 };
 
-use super::format::{Amount, Direction, Input, MapSource, Op, Pipeline};
+use super::format::{Amount, Direction, Input, MapSource, Op, PaintKind, Pipeline};
+use super::layer::Layer;
 use super::template::{expand_template, get_template_keys};
 
 pub enum Value {
@@ -54,6 +55,8 @@ struct FileStamp {
     path: PathBuf,
     modified: Option<SystemTime>,
     len: Option<u64>,
+    /// Revision of a layer given in memory instead of the file
+    layer_revision: Option<u64>,
 }
 
 impl FileStamp {
@@ -63,8 +66,15 @@ impl FileStamp {
             modified: metadata.as_ref().and_then(|metadata| metadata.modified().ok()),
             len: metadata.map(|metadata| metadata.len()),
             path,
+            layer_revision: None,
         }
     }
+}
+
+/// A layer replacing the contents of its file, such as one being painted
+struct LayerOverride {
+    revision: u64,
+    layer: Arc<Layer>,
 }
 
 /// Everything a node's result depends on: while the key stays the same, the
@@ -99,6 +109,9 @@ pub struct Session {
     palette: Option<LoadedPalette>,
     entries: HashMap<String, Entry>,
     next_generation: u64,
+    /// Layers by absolute path, used instead of their files
+    layers: HashMap<PathBuf, LayerOverride>,
+    next_layer_revision: u64,
 }
 
 impl Session {
@@ -110,6 +123,8 @@ impl Session {
             palette: None,
             entries: HashMap::new(),
             next_generation: 1,
+            layers: HashMap::new(),
+            next_layer_revision: 1,
         }
     }
 
@@ -125,6 +140,19 @@ impl Session {
 
     pub fn expand_path(&self, template: &str) -> Result<PathBuf, String> {
         expand_template(template, &self.params).map(|path| self.base_dir.join(path))
+    }
+
+    /// Uses `layer` instead of the file at `path` (absolute, as
+    /// `expand_path` gives) until `remove_layer`
+    pub fn set_layer(&mut self, path: PathBuf, layer: Arc<Layer>) {
+        let revision = self.next_layer_revision;
+        self.next_layer_revision += 1;
+        self.layers.insert(path, LayerOverride { revision, layer });
+    }
+
+    /// Goes back to reading the layer at `path` from its file
+    pub fn remove_layer(&mut self, path: &Path) {
+        self.layers.remove(path);
     }
 
     pub fn get_palette(&self) -> Option<&Palette> {
@@ -202,7 +230,17 @@ impl Session {
             files: op
                 .get_file_templates()
                 .into_iter()
-                .map(|template| self.expand_path(template).map(FileStamp::read))
+                .map(|template| {
+                    self.expand_path(template).map(|path| match self.layers.get(&path) {
+                        Some(layer) => FileStamp {
+                            path,
+                            modified: None,
+                            len: None,
+                            layer_revision: Some(layer.revision),
+                        },
+                        None => FileStamp::read(path),
+                    })
+                })
                 .collect(),
         }
     }
@@ -249,7 +287,14 @@ impl Session {
             .map(|file| file.as_ref().map(|stamp| stamp.path.as_path()).map_err(Clone::clone))
             .collect::<Result<Vec<_>, _>>()
             .map_err(NodeError::Failed)?;
-        evaluate_op(palette, op, &inputs, &files)
+        let get_layer = |path: &Path| -> Result<Option<Layer>, String> {
+            match self.layers.get(path) {
+                Some(layer) => Ok(Some(layer.layer.as_ref().clone())),
+                None if path.exists() => Layer::load(path).map(Some),
+                None => Ok(None),
+            }
+        };
+        evaluate_op(palette, op, &inputs, &files, &get_layer)
             .map(Arc::new)
             .map_err(NodeError::Failed)
     }
@@ -377,12 +422,14 @@ fn resolve_ranges(palette: &Palette, names: &[String]) -> Result<Vec<RangeId>, V
 }
 
 /// Computes one node from its input values and the resolved paths of the
-/// files it reads (see `Op::get_file_templates`)
+/// files it reads (see `Op::get_file_templates`); `get_layer` gives a
+/// painted layer, None when it does not exist yet
 fn evaluate_op(
     palette: &Palette,
     op: &Op,
     inputs: &HashMap<&str, Arc<Value>>,
     files: &[&Path],
+    get_layer: &dyn Fn(&Path) -> Result<Option<Layer>, String>,
 ) -> Result<Value, String> {
     let get_image = |node: &str| match inputs[node].as_ref() {
         Value::Image(image) => image,
@@ -426,6 +473,39 @@ fn evaluate_op(
     Ok(match op {
         Op::Load { .. } => {
             Value::Image(palette.quantise_image(&LoadedImage::load(files[0]).map_err(wrap_error)?))
+        }
+        Op::Paint {
+            kind,
+            reference,
+            width,
+            height,
+            ..
+        } => {
+            let (width, height) = match reference.as_deref().filter(|node| !node.is_empty()) {
+                Some(node) => {
+                    let image = get_image(node);
+                    (image.get_width(), image.get_height())
+                }
+                None => (*width, *height),
+            };
+            check_size(width, height)?;
+            let layer = get_layer(files[0])?
+                .map(|layer| layer.create_resized(width, height))
+                .unwrap_or_else(|| Layer::create_empty(width, height));
+            match kind {
+                PaintKind::Image => {
+                    let indices: Vec<Option<PaletteIndex>> = layer
+                        .get_values()
+                        .iter()
+                        .map(|value| value.map(|index| PaletteIndex::from(index as usize)))
+                        .collect();
+                    Value::Image(palette.create_indexed_image(width, height, &indices).map_err(wrap_error)?)
+                }
+                PaintKind::Mask => Value::Mask(
+                    Mask::create_from_values(width, height, layer.get_values().iter().map(Option::is_some).collect())
+                        .map_err(wrap_error)?,
+                ),
+            }
         }
         Op::Fill {
             width,
@@ -787,6 +867,73 @@ mod tests {
         session.set_params(HashMap::from([("input".to_string(), "texture.png".to_string())]));
         evaluate(&mut session, &pipeline);
         assert!(matches!(session.get_result("after"), Some(Ok(_))));
+    }
+
+    #[test]
+    fn painted_layers_drive_other_nodes() {
+        let dir = create_fixture("paint");
+        let mut layer = Layer::create_empty(4, 4);
+        // Index 6 is in Red
+        layer.set(1, 1, Some(6));
+        layer.set(2, 1, Some(6));
+        layer.save(&dir.join("paint/colors.png")).unwrap();
+        let mut mask = Layer::create_empty(2, 2);
+        mask.set(0, 0, Some(255));
+        mask.save(&dir.join("paint/mask.png")).unwrap();
+        let pipeline = parse(
+            r#"
+            "src": Load(path: "{input}"),
+            "colors": Paint(path: "paint/colors.png", reference: "src", width: 1, height: 1),
+            "mask": Paint(path: "paint/mask.png", kind: Mask, width: 2, height: 2),
+            "nothing": Paint(path: "paint/missing.png", width: 3, height: 2),
+            "covered": Combine(base: "src", over: "colors"),
+            "darkened": Darken(input: "src", amount: (from: "colors", scale: 10.0)),
+            "#,
+        );
+        let mut session = create_session(&dir, "texture.png");
+        evaluate(&mut session, &pipeline);
+        let get_image = |session: &Session, node: &str| -> IndexedImage {
+            match session.get_result(node) {
+                Some(Ok(value)) => match value.as_ref() {
+                    Value::Image(image) => image.clone(),
+                    Value::Mask(_) => panic!("{node} is a mask"),
+                },
+                other => panic!("{node}: {:?}", other.map(|result| result.as_ref().err())),
+            }
+        };
+        let source = get_image(&session, "src");
+        let colors = get_image(&session, "colors");
+        // The reference sets the size; indices are exact
+        assert_eq!((colors.get_width(), colors.get_height()), (4, 4));
+        assert_eq!(colors.get_pixels()[5].get_index().get_position(), 6);
+        assert_eq!(colors.get_pixels()[0].get_alpha(), 0f32);
+        // Unpainted pixels have no effect
+        let covered = get_image(&session, "covered");
+        let darkened = get_image(&session, "darkened");
+        for position in 0..16 {
+            let painted = position == 5 || position == 6;
+            let index = |image: &IndexedImage| image.get_pixels()[position].get_index().get_position();
+            assert_eq!(index(&covered) == 6, painted || index(&source) == 6, "covered {position}");
+            let lightness = |image: &IndexedImage| image.get_pixels()[position].get_real_lightness();
+            assert_eq!(lightness(&darkened) == lightness(&source), !painted || lightness(&source) == 0f32, "darkened {position}");
+        }
+        let Some(Ok(value)) = session.get_result("mask") else {
+            panic!()
+        };
+        let Value::Mask(mask) = value.as_ref() else { panic!() };
+        assert_eq!(mask.get_values(), [true, false, false, false]);
+        assert!(get_image(&session, "nothing").get_pixels().iter().all(|pixel| pixel.get_alpha() == 0f32));
+
+        // A layer in memory replaces the file and recomputes what reads it
+        let mut painted = layer.clone();
+        painted.set(0, 0, Some(1));
+        let path = session.expand_path("paint/colors.png").unwrap();
+        session.set_layer(path.clone(), Arc::new(painted));
+        assert_eq!(evaluate(&mut session, &pipeline), ["colors", "covered", "darkened"]);
+        assert_eq!(get_image(&session, "colors").get_pixels()[0].get_index().get_position(), 1);
+        assert!(evaluate(&mut session, &pipeline).is_empty());
+        session.remove_layer(&path);
+        assert_eq!(evaluate(&mut session, &pipeline), ["colors", "covered", "darkened"]);
     }
 
     #[test]

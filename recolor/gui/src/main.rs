@@ -5,6 +5,7 @@ mod app;
 mod document;
 mod editor;
 mod graph;
+mod paint;
 
 use std::path::PathBuf;
 

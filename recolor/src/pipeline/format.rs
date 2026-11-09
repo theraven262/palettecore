@@ -155,6 +155,17 @@ impl Input {
     }
 }
 
+/// What a Paint node paints
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq)]
+pub enum PaintKind {
+    /// Palette indices; unpainted pixels are transparent, so they have no
+    /// effect where the image is a secondary input
+    #[default]
+    Image,
+    /// Set where painted
+    Mask,
+}
+
 /// Range pairs of a Remap: written in the node, or the path of a .map file
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(untagged)]
@@ -211,6 +222,20 @@ pub enum Op {
         width: usize,
         height: usize,
         index: u32,
+    },
+    /// A painted layer, kept in its own file
+    Paint {
+        /// Layer file; a parameter in it, such as {input_stem}, gives each
+        /// texture its own layer. A missing file is an empty layer
+        path: String,
+        #[serde(default, skip_serializing_if = "is_default")]
+        kind: PaintKind,
+        /// Image setting the canvas size, shown under the paint
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<String>,
+        /// Canvas size without a reference
+        width: usize,
+        height: usize,
     },
     Gradient {
         width: usize,
@@ -343,7 +368,7 @@ pub struct InputSlot<'a> {
 
 /// Node types by menu group, as written in pipeline files
 pub const OP_GROUPS: &[(&str, &[&str])] = &[
-    ("Sources", &["Load", "Fill", "Gradient"]),
+    ("Sources", &["Load", "Paint", "Fill", "Gradient"]),
     ("Ranges", &["Remap", "RemapBy"]),
     ("Lightness", &["Darken", "Brighten", "Contrast", "Multiply", "Invert"]),
     ("Masks", &["StepMask", "RangeMask", "Not", "And", "Or"]),
@@ -358,6 +383,13 @@ impl Op {
         let (image, mask) = (image.to_string(), mask.to_string());
         Some(match name {
             "Load" => Op::Load { path: String::new() },
+            "Paint" => Op::Paint {
+                path: String::new(),
+                kind: PaintKind::Image,
+                reference: None,
+                width: 64,
+                height: 64,
+            },
             "Fill" => Op::Fill {
                 width: 64,
                 height: 64,
@@ -474,6 +506,12 @@ impl Op {
         }
         match self {
             Op::Load { .. } | Op::Fill { .. } | Op::Gradient { .. } => vec![],
+            Op::Paint { reference, .. } => vec![InputSlot {
+                field: "reference",
+                node: reference.as_deref().filter(|node| !node.is_empty()),
+                kind: Image,
+                optional: true,
+            }],
             Op::Remap { input, .. }
             | Op::Invert { input }
             | Op::StepMask { input, .. }
@@ -551,6 +589,7 @@ impl Op {
             (Op::Multiply { by, .. } | Op::RemapBy { by, .. }, "by") => set_node(by),
             (Op::And { with, .. } | Op::Or { with, .. }, "with") => set_node(with),
             (Op::Combine { over, .. }, "over") => set_node(over),
+            (Op::Paint { reference, .. }, "reference") => *reference = Some(node.to_string()),
             (Op::Combine { mask, .. }, "mask") => match mask {
                 Some(input) => set_node(input),
                 None => *mask = Some(Input::Name(node.to_string())),
@@ -580,6 +619,10 @@ impl Op {
                 *mask = None;
                 true
             }
+            (Op::Paint { reference, .. }, "reference") if reference.is_some() => {
+                *reference = None;
+                true
+            }
             (op, field) if connected => op.set_input(field, ""),
             _ => false,
         }
@@ -600,6 +643,7 @@ impl Op {
         use Kind::{Image, Mask};
         match self {
             Op::Load { .. } | Op::Fill { .. } | Op::Gradient { .. } => vec![],
+            Op::Paint { reference, .. } => reference.iter().map(|node| (node.as_str(), Image)).collect(),
             Op::Remap { input, .. }
             | Op::Invert { input }
             | Op::StepMask { input, .. }
@@ -635,6 +679,7 @@ impl Op {
         match self {
             Op::Load { .. } => "Load",
             Op::Fill { .. } => "Fill",
+            Op::Paint { .. } => "Paint",
             Op::Gradient { .. } => "Gradient",
             Op::Remap { .. } => "Remap",
             Op::RemapBy { .. } => "RemapBy",
@@ -660,7 +705,7 @@ impl Op {
     /// Path templates of files the node reads
     pub fn get_file_templates(&self) -> Vec<&str> {
         match self {
-            Op::Load { path } => vec![path],
+            Op::Load { path } | Op::Paint { path, .. } => vec![path],
             Op::Remap {
                 map: MapSource::File(map),
                 ..
@@ -671,7 +716,11 @@ impl Op {
 
     pub fn get_output_kind(&self) -> Kind {
         match self {
-            Op::StepMask { .. }
+            Op::Paint {
+                kind: PaintKind::Mask,
+                ..
+            }
+            | Op::StepMask { .. }
             | Op::RangeMask { .. }
             | Op::Not { .. }
             | Op::And { .. }

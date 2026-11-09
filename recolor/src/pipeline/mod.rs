@@ -1,6 +1,7 @@
 mod edit;
 mod format;
 mod graph;
+mod layer;
 mod session;
 mod template;
 
@@ -10,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 pub use format::{
     Amount, Direction, Input, InputSlot, Kind, MapSource, MirrorAxis, OP_GROUPS, Op, Output, OutputFormat,
-    PaletteSource, Pipeline,
+    PaintKind, PaletteSource, Pipeline,
 };
+pub use layer::Layer;
 pub use graph::Structure;
 pub use session::{NodeError, NodeResult, Session, Value};
 

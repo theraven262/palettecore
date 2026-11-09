@@ -46,6 +46,12 @@ map or palette it reads, in another program updates the window too.
   written to a file.
 - **Preview:** zoomable; point at a pixel to see its index, range and real
   lightness. Masks of the same size can be drawn over an image.
+- **Painting:** select a Paint node and open the Preview. Pencil (B),
+  eraser (E, or the right button) and picker (I); the brush index comes
+  from the palette menu, grouped by range. "Show" switches between the layer
+  over its reference and the result of any node of the same size, to paint
+  while watching it. Strokes undo one at a time; layers are written with
+  Ctrl+S.
 - **Run** writes the outputs, **Batch** runs once per file of a folder.
 - Ctrl+S saves (comments inside the pipeline are not kept), Ctrl+Z and
   Ctrl+Shift+Z undo and redo.
@@ -97,6 +103,10 @@ over: (node: "decal", at: (16, 16), wrap: false)
 
 - With `wrap: false`, pixels the secondary input doesn't cover are left
   untouched. They're also unmasked, or unchanged for lightness operations.
+- **Fully transparent pixels of a secondary input have no effect**, as if
+  it didn't cover them: `Combine` keeps the base, amounts and `Multiply`
+  leave the pixel unchanged, `RemapBy` keeps its range. This makes painted
+  layers work in any slot.
 
 ## Amounts
 
@@ -119,6 +129,7 @@ operations.
 |---|---|---|
 | **Sources** | | |
 | `Load` | `path` | image, quantised to the nearest palette color; real lightness from the source pixels |
+| `Paint` | `path, kind: Image\|Mask, reference` (optional), `width, height` | a layer painted in the editor and kept in its own file (`path`, may use parameters such as `{input_stem}` for one layer per texture; a missing file is an empty layer). Image layers hold palette indices, unpainted pixels transparent; mask layers are set where painted. `reference` sets the size, `width` and `height` apply without one |
 | `Fill` | `width, height, index` | image of one palette index |
 | `Gradient` | `width, height, range, from, to, direction: Horizontal\|Vertical` | image in `range`, real lightness `from`→`to` (0–1) |
 | **Ranges** | | |
