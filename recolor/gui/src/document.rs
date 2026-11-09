@@ -20,6 +20,7 @@ use recolor::pipeline::{
 use crate::editor::{self, Choices};
 use crate::graph::{self, GraphAction, GraphState, NodeState};
 use crate::paint::{self, Canvas, PaintAction, PaintState, Tool};
+use crate::view::{ViewState, show_view};
 
 /// How often files are checked for changes
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -27,7 +28,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// slider drag is one step
 const UNDO_COALESCE: Duration = Duration::from_millis(800);
 const THUMBNAIL_SIZE: f32 = 40f32;
-const MAX_ZOOM: usize = 64;
 /// Color of set mask pixels drawn over an image
 const OVERLAY_COLOR: [u8; 4] = [255, 0, 255, 120];
 const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
@@ -119,8 +119,8 @@ pub struct Document {
     textures: HashMap<String, Textures>,
     selected: Option<String>,
     overlay: Option<String>,
-    zoom: usize,
-    fit_requested: bool,
+    /// Zoom and tiling of the preview
+    image_view: ViewState,
     /// Pixel under the pointer in the preview, from the previous frame
     hovered: Option<(usize, usize)>,
     last_poll: Option<Instant>,
@@ -161,8 +161,7 @@ impl Document {
             textures: HashMap::new(),
             selected: None,
             overlay: None,
-            zoom: 1,
-            fit_requested: true,
+            image_view: ViewState::default(),
             hovered: None,
             last_poll: None,
             title: String::new(),
@@ -262,7 +261,7 @@ impl Document {
                 .next()
                 .or(self.order.last())
                 .cloned();
-            self.fit_requested = true;
+            self.image_view.request_fit();
         }
         if !self.overlay.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
             self.overlay = None;
@@ -354,7 +353,7 @@ impl Document {
             GraphAction::Open(node) => {
                 self.selected = Some(node);
                 self.view = View::Preview;
-                self.fit_requested = true;
+                self.image_view.request_fit();
             }
             GraphAction::Move { node, position } => {
                 self.apply_change(&format!("move {node}"), |pipeline| {
@@ -661,7 +660,14 @@ impl Document {
             self.apply_undo();
         }
         if self.view == View::Preview {
-            for (key, tool) in [(Key::B, Tool::Pencil), (Key::E, Tool::Eraser), (Key::I, Tool::Picker)] {
+            for (key, tool) in [
+                (Key::B, Tool::Pencil),
+                (Key::E, Tool::Eraser),
+                (Key::I, Tool::Picker),
+                (Key::G, Tool::Fill),
+                (Key::L, Tool::Line),
+                (Key::R, Tool::Rectangle),
+            ] {
                 if ctx.input(|input| input.key_pressed(key)) {
                     self.paint.tool = tool;
                 }
@@ -892,7 +898,7 @@ impl Document {
             .as_ref()
             .map(|pipeline| pipeline.params.keys().cloned().collect())
             .unwrap_or_default();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!running, egui::Button::new("Run"))
                 .on_hover_text("write the outputs shown, as edited")
@@ -1015,7 +1021,7 @@ impl Document {
             && self.selected.as_ref() != Some(&node)
         {
             self.selected = Some(node);
-            self.fit_requested = true;
+            self.image_view.request_fit();
         }
     }
 
@@ -1091,13 +1097,6 @@ impl Document {
         let (width, height) = (textures.width, textures.height);
         self.show_preview_toolbar(ui, &node, width, height);
 
-        let available = ui.available_size();
-        if self.fit_requested {
-            let fit = (available.x / width as f32).min(available.y / height as f32).floor();
-            self.zoom = (fit as usize).clamp(1, MAX_ZOOM);
-            self.fit_requested = false;
-        }
-        let zoom = self.zoom;
         let textures = &self.textures[&node];
         let overlay = self
             .overlay
@@ -1105,46 +1104,10 @@ impl Document {
             .and_then(|mask| self.textures.get(mask))
             .filter(|mask| mask.width == width && mask.height == height)
             .and_then(|mask| mask.overlay.as_ref());
-
-        let mut hovered = None;
-        let mut zoom_step = 0;
-        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-            let size = Vec2::new((width * zoom) as f32, (height * zoom) as f32);
-            let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-            let painter = ui.painter_at(rect);
-            paint_checkerboard(&painter, rect);
-            paint_texture(&painter, &textures.view, rect);
-            if let Some(overlay) = overlay {
-                paint_texture(&painter, overlay, rect);
-            }
-            if let Some(pointer) = response.hover_pos() {
-                let x = ((pointer.x - rect.min.x) / zoom as f32) as usize;
-                let y = ((pointer.y - rect.min.y) / zoom as f32) as usize;
-                if x < width && y < height {
-                    hovered = Some((x, y));
-                    if zoom >= 4 {
-                        let min = rect.min + Vec2::new((x * zoom) as f32, (y * zoom) as f32);
-                        let pixel = Rect::from_min_size(min, Vec2::splat(zoom as f32));
-                        painter.rect_stroke(
-                            pixel,
-                            0f32,
-                            Stroke::new(1f32, Color32::WHITE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-                // Ctrl + scroll zooms
-                let delta = ui.input(|input| input.zoom_delta());
-                zoom_step = match delta {
-                    delta if delta > 1f32 => 1,
-                    delta if delta < 1f32 => -1,
-                    _ => 0,
-                };
-            }
-        });
-        self.hovered = hovered;
-        self.zoom = self.zoom.saturating_add_signed(zoom_step).clamp(1, MAX_ZOOM);
+        let shown: Vec<&TextureHandle> = std::iter::once(&textures.view).chain(overlay).collect();
+        self.hovered = show_view(ui, &mut self.image_view, width, height, &shown, false, |_, _, _, _| ());
     }
+
 
     /// The preview of a Paint node: a canvas painting its layer
     fn show_paint_canvas(&mut self, ui: &mut egui::Ui, node: &str) {
@@ -1171,12 +1134,6 @@ impl Document {
         };
         let (width, height) = (textures.width, textures.height);
         self.show_paint_toolbar(ui, node, kind, width, height);
-        let available = ui.available_size();
-        if self.fit_requested {
-            let fit = (available.x / width as f32).min(available.y / height as f32).floor();
-            self.zoom = (fit as usize).clamp(1, MAX_ZOOM);
-            self.fit_requested = false;
-        }
 
         let same_size = |other: &&Textures| other.width == width && other.height == height;
         let reference = reference.filter(|reference| !reference.is_empty());
@@ -1213,18 +1170,40 @@ impl Document {
                 _ => None,
             }
         };
+        // Fills spread over pixels of one range in what is shown; on the
+        // layer alone, over pixels of one value
+        let by_range = source != node;
+        let region = |x: usize, y: usize| -> u64 {
+            match session.get_result(&source) {
+                Some(Ok(value)) => match value.as_ref() {
+                    Value::Image(image) => match image.get_pixels().get(y * image.get_width() + x) {
+                        Some(pixel) if pixel.get_alpha() > 0f32 => match by_range {
+                            true => {
+                                let mut hasher = std::hash::DefaultHasher::new();
+                                std::hash::Hash::hash(&pixel.get_range(), &mut hasher);
+                                std::hash::Hasher::finish(&hasher)
+                            }
+                            false => pixel.get_index().get_position() as u64,
+                        },
+                        _ => u64::MAX,
+                    },
+                    Value::Mask(mask) => mask.get_values().get(y * mask.get_width() + x).copied().unwrap_or_default() as u64,
+                },
+                _ => u64::MAX,
+            }
+        };
         let canvas = Canvas {
             width,
             height,
-            zoom: self.zoom,
             textures: shown,
             pencil_value: match kind {
                 PaintKind::Image => self.paint.index,
                 PaintKind::Mask => 255,
             },
             pick: &pick,
+            region: &region,
         };
-        let (actions, hovered) = paint::show_canvas(ui, &mut self.paint, &canvas);
+        let (actions, hovered) = paint::show_canvas(ui, &mut self.paint, &mut self.image_view, &canvas);
         self.hovered = hovered;
         for action in actions {
             match action {
@@ -1275,20 +1254,19 @@ impl Document {
             })
             .cloned()
             .collect();
-        ui.horizontal(|ui| {
-            if ui.button("−").clicked() {
-                self.zoom = self.zoom.saturating_sub(1).max(1);
-            }
-            ui.label(format!("{}×", self.zoom));
-            if ui.button("+").clicked() {
-                self.zoom = (self.zoom + 1).min(MAX_ZOOM);
-            }
-            if ui.button("Fit").clicked() {
-                self.fit_requested = true;
-            }
+        // Wraps onto more rows in a narrow window instead of running under
+        // the side panels
+        ui.horizontal_wrapped(|ui| {
+            self.image_view.show_controls(ui);
             ui.separator();
-            ui.selectable_value(&mut self.paint.tool, Tool::Pencil, "Pencil").on_hover_text("B; the right button erases");
+            ui.selectable_value(&mut self.paint.tool, Tool::Pencil, "Pencil").on_hover_text("B; the right button erases with any tool");
             ui.selectable_value(&mut self.paint.tool, Tool::Eraser, "Eraser").on_hover_text("E");
+            ui.selectable_value(&mut self.paint.tool, Tool::Fill, "Fill").on_hover_text(
+                "G: the connected pixels of one range in what is shown (one value on the layer alone); Shift: all of them",
+            );
+            ui.selectable_value(&mut self.paint.tool, Tool::Line, "Line").on_hover_text("L: drag");
+            ui.selectable_value(&mut self.paint.tool, Tool::Rectangle, "Rectangle")
+                .on_hover_text("R: drag; filled, Shift for the outline");
             if kind == PaintKind::Image {
                 ui.selectable_value(&mut self.paint.tool, Tool::Picker, "Picker")
                     .on_hover_text("I: take the index shown under the pointer");
@@ -1355,17 +1333,10 @@ impl Document {
             })
             .cloned()
             .collect();
-        ui.horizontal(|ui| {
-            if ui.button("−").clicked() {
-                self.zoom = self.zoom.saturating_sub(1).max(1);
-            }
-            ui.label(format!("{}×", self.zoom));
-            if ui.button("+").clicked() {
-                self.zoom = (self.zoom + 1).min(MAX_ZOOM);
-            }
-            if ui.button("Fit").clicked() {
-                self.fit_requested = true;
-            }
+        // Wraps onto more rows in a narrow window instead of running under
+        // the side panels
+        ui.horizontal_wrapped(|ui| {
+            self.image_view.show_controls(ui);
             if is_image {
                 ui.separator();
                 egui::ComboBox::from_id_salt("overlay")
@@ -1660,7 +1631,7 @@ impl Document {
                 egui::ScrollArea::vertical().show(ui, |ui| self.show_inspector(ui));
             });
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.view, View::Graph, "Graph");
                 ui.selectable_value(&mut self.view, View::Preview, "Preview");
                 if self.view == View::Graph {

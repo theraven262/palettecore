@@ -44,11 +44,16 @@ map or palette it reads, in another program updates the window too.
   background pans.
 - **Inspector:** the selected node's name and settings, and whether it is
   written to a file.
-- **Preview:** zoomable; point at a pixel to see its index, range and real
-  lightness. Masks of the same size can be drawn over an image.
+- **Preview:** zoomable (Ctrl+scroll); point at a pixel to see its index,
+  range and real lightness. Masks of the same size can be drawn over an
+  image. **Wrap** repeats the image over the whole view to check how it
+  tiles; scroll or drag to move it (the middle button while painting).
 - **Painting:** select a Paint node and open the Preview. Pencil (B),
-  eraser (E, or the right button) and picker (I); the brush index comes
-  from the palette menu, grouped by range. "Show" switches between the layer
+  eraser (E; the right button erases with any tool), fill (G: the connected
+  pixels of one range in what is shown, or of one value on the layer alone;
+  Shift fills all of them), line (L), rectangle (R; Shift for the outline)
+  and picker (I). With **Wrap** every tool paints across the edges. The
+  brush index comes from the palette menu, grouped by range. "Show" switches between the layer
   over its reference and the result of any node of the same size, to paint
   while watching it. Strokes undo one at a time; layers are written with
   Ctrl+S.
