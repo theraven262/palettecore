@@ -304,6 +304,12 @@ pub enum Op {
     Invert {
         input: String,
     },
+    Noise {
+        input: String,
+        amount: Amount,
+        #[serde(default, skip_serializing_if = "is_default")]
+        seed: u32,
+    },
     // Masks
     StepMask {
         input: String,
@@ -399,7 +405,7 @@ pub struct InputSlot<'a> {
 pub const OP_GROUPS: &[(&str, &[&str])] = &[
     ("Sources", &["Load", "Paint", "Fill", "Gradient"]),
     ("Ranges", &["Remap", "RemapBy"]),
-    ("Lightness", &["Darken", "Brighten", "Contrast", "Multiply", "Invert"]),
+    ("Lightness", &["Darken", "Brighten", "Contrast", "Multiply", "Invert", "Noise"]),
     ("Masks", &["StepMask", "RangeMask", "Dither", "Not", "And", "Or"]),
     ("Composition", &["Combine"]),
     ("Geometry", &["ScaleInt", "Crop", "Tile", "Mirror", "Rotate"]),
@@ -459,6 +465,11 @@ impl Op {
                 strength: 1f32,
             },
             "Invert" => Op::Invert { input: image },
+            "Noise" => Op::Noise {
+                input: image,
+                amount: Amount::Constant(0.1),
+                seed: 0,
+            },
             "StepMask" => Op::StepMask {
                 input: image,
                 lightness: 0.5,
@@ -558,7 +569,8 @@ impl Op {
             | Op::Rotate { input, .. } => vec![slot("input", input, Image)],
             Op::Darken { input, amount }
             | Op::Brighten { input, amount }
-            | Op::Contrast { input, amount, .. } => {
+            | Op::Contrast { input, amount, .. }
+            | Op::Noise { input, amount, .. } => {
                 vec![slot("input", input, Image), amount_slot(amount)]
             }
             Op::Multiply { input, by, .. } | Op::RemapBy { input, by } => {
@@ -602,6 +614,7 @@ impl Op {
                 | Op::Darken { input, .. }
                 | Op::Brighten { input, .. }
                 | Op::Contrast { input, .. }
+                | Op::Noise { input, .. }
                 | Op::Multiply { input, .. }
                 | Op::RemapBy { input, .. }
                 | Op::Not { input }
@@ -611,7 +624,10 @@ impl Op {
             )
             | (Op::Combine { base: input, .. }, "base") => *input = node.to_string(),
             (
-                Op::Darken { amount, .. } | Op::Brighten { amount, .. } | Op::Contrast { amount, .. },
+                Op::Darken { amount, .. }
+                | Op::Brighten { amount, .. }
+                | Op::Contrast { amount, .. }
+                | Op::Noise { amount, .. },
                 "amount",
             ) => match amount {
                 Amount::From { from, .. } => set_node(from),
@@ -644,7 +660,10 @@ impl Op {
             .any(|slot| slot.field == field && slot.node.is_some());
         match (self, field) {
             (
-                Op::Darken { amount, .. } | Op::Brighten { amount, .. } | Op::Contrast { amount, .. },
+                Op::Darken { amount, .. }
+                | Op::Brighten { amount, .. }
+                | Op::Contrast { amount, .. }
+                | Op::Noise { amount, .. },
                 "amount",
             ) if matches!(amount, Amount::From { .. }) =>
             {
@@ -692,7 +711,8 @@ impl Op {
             | Op::Rotate { input, .. } => vec![(input, Image)],
             Op::Darken { input, amount }
             | Op::Brighten { input, amount }
-            | Op::Contrast { input, amount, .. } => match amount {
+            | Op::Contrast { input, amount, .. }
+            | Op::Noise { input, amount, .. } => match amount {
                 Amount::Constant(_) => vec![(input, Image)],
                 Amount::From { from, .. } => vec![(input, Image), (from.get_node(), Image)],
             },
@@ -723,6 +743,7 @@ impl Op {
             Op::Darken { .. } => "Darken",
             Op::Brighten { .. } => "Brighten",
             Op::Contrast { .. } => "Contrast",
+            Op::Noise { .. } => "Noise",
             Op::Multiply { .. } => "Multiply",
             Op::Invert { .. } => "Invert",
             Op::StepMask { .. } => "StepMask",

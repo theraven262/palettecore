@@ -3,6 +3,7 @@ mod edit;
 mod format;
 mod graph;
 mod layer;
+mod noise;
 mod session;
 mod template;
 

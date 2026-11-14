@@ -146,6 +146,7 @@ operations.
 | `Contrast` | `input, amount, pivot` (optional) | P + (L − P) · (1 + a): more contrast for positive a, less for negative, flat at −1. The pivot P is `pivot` (0–1) or, without it, the middle lightness of each pixel's range |
 | `Multiply` | `input, by, strength` (optional, default 1) | L · (1 − s · (1 − L_by / 100)): 1 is a full multiply, 0.5 half the effect, 0 none |
 | `Invert` | `input` | 100 − L |
+| `Noise` | `input, amount, seed` (optional, default 0) | L + 100 · a · (n − ½), where n (0–1) comes from a fixed hash of the pixel's position, its palette index and `seed`: a pixel that stays the same gets the same noise in every run and every frame of an animation. Small amounts give grain; amount 1 on a flat lightness of 0.5 gives noise over the whole 0–100, which `Dither` turns into a random dither |
 | **Masks** | | |
 | `StepMask` | `input, lightness` | set where real lightness < `lightness` (0–1) |
 | `RangeMask` | `input, ranges: [...]` | set where the pixel belongs to one of `ranges` |

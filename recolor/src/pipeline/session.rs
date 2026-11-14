@@ -16,6 +16,7 @@ use dpal::color_palette::{
 use super::format::{Amount, Direction, Input, MapSource, Op, PaintKind, Pipeline};
 use super::dither::create_dither_mask;
 use super::layer::Layer;
+use super::noise::get_noise;
 use super::template::{expand_template, get_template_keys};
 
 pub enum Value {
@@ -600,6 +601,34 @@ fn evaluate_op(
                 constant => constant,
             };
             shift_lightness(input, LightnessOp::Multiply, amounts)?
+        }
+        Op::Noise { input, amount, seed } => {
+            // Per pixel: amount · (noise − ½), added to the lightness
+            let image = get_image(input);
+            let (width, height) = (image.get_width(), image.get_height());
+            let amounts = get_amounts(input, amount)?;
+            let values = image
+                .get_pixels()
+                .iter()
+                .enumerate()
+                .map(|(position, pixel)| {
+                    let amount = match &amounts {
+                        Amounts::Constant(amount) => Some(*amount),
+                        Amounts::PerPixel { values, .. } => values[position],
+                    };
+                    let noise = get_noise(position % width, position / width, pixel.get_index().get_position(), *seed);
+                    amount.map(|amount| amount * (noise - 0.5))
+                })
+                .collect();
+            shift_lightness(
+                input,
+                LightnessOp::Add,
+                Amounts::PerPixel {
+                    width,
+                    height,
+                    values,
+                },
+            )?
         }
         Op::Invert { input } => shift_lightness(input, LightnessOp::Invert, Amounts::Constant(0f32))?,
         Op::StepMask { input, lightness } => Value::Mask(get_image(input).make_mask(MaskType::Step {

@@ -138,6 +138,11 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                     row(ui, "by", &mut |ui| edit_input(ui, "by", by, &choices.images));
                     row(ui, "strength", &mut |ui| edit_fraction(ui, strength, 0f32..=1f32));
                 }
+                Op::Noise { input, amount, seed } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "amount", &mut |ui| edit_amount(ui, amount, 0f32..=1f32, &choices.images));
+                    row(ui, "seed", &mut |ui| ui.add(egui::DragValue::new(seed)).changed());
+                }
                 Op::Invert { input } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
                 }
