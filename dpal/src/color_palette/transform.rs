@@ -16,6 +16,8 @@ pub enum LightnessOp {
     Multiply,
     /// 100 − L, ignoring a
     Invert,
+    /// L + 100 · a
+    Add,
     /// P + (L − P) · (1 + a): spreads lightness away from the pivot P (0 to
     /// 100), or pulls it in for negative a. Without a pivot, P is the
     /// middle of the lightness span of the pixel's range
@@ -30,6 +32,7 @@ impl LightnessOp {
             LightnessOp::Brighten => lightness * (1f32 + amount),
             LightnessOp::Multiply => lightness * amount,
             LightnessOp::Invert => 100f32 - lightness,
+            LightnessOp::Add => lightness + 100f32 * amount,
             LightnessOp::Contrast { pivot } => {
                 let pivot = pivot.unwrap_or(range_middle);
                 pivot + (lightness - pivot) * (1f32 + amount)
