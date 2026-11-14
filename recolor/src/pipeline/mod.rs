@@ -1,3 +1,4 @@
+mod dither;
 mod edit;
 mod format;
 mod graph;
@@ -10,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use format::{
-    Amount, Direction, Input, InputSlot, Kind, MapSource, MirrorAxis, OP_GROUPS, Op, Output, OutputFormat,
+    Amount, Direction, DitherPattern, Input, InputSlot, Kind, MapSource, MirrorAxis, OP_GROUPS, Op, Output, OutputFormat,
     PaintKind, PaletteSource, Pipeline,
 };
 pub use layer::Layer;

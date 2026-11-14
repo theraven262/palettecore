@@ -14,6 +14,7 @@ use dpal::color_palette::{
 };
 
 use super::format::{Amount, Direction, Input, MapSource, Op, PaintKind, Pipeline};
+use super::dither::create_dither_mask;
 use super::layer::Layer;
 use super::template::{expand_template, get_template_keys};
 
@@ -608,6 +609,11 @@ fn evaluate_op(
             let ranges = resolve_ranges(palette, ranges).map_err(|problems| problems.join("; "))?;
             Value::Mask(get_image(input).make_range_mask(&ranges))
         }
+        Op::Dither {
+            input,
+            pattern,
+            offset,
+        } => Value::Mask(create_dither_mask(get_image(input), *pattern, *offset)),
         Op::Not { input } => Value::Mask(get_mask(input).clone().invert()),
         Op::And { input, with } => Value::Mask(
             get_mask(input)

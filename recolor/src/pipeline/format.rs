@@ -166,6 +166,27 @@ pub enum PaintKind {
     Mask,
 }
 
+/// Threshold pattern of a Dither: an ordered (Bayer) matrix, fixed to
+/// pixel positions so the result repeats exactly and tiles when the size
+/// divides the image's
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq)]
+pub enum DitherPattern {
+    /// 4×4: 17 levels
+    #[default]
+    Bayer4,
+    /// 8×8: 65 levels
+    Bayer8,
+}
+
+impl DitherPattern {
+    pub fn get_size(&self) -> usize {
+        match self {
+            DitherPattern::Bayer4 => 4,
+            DitherPattern::Bayer8 => 8,
+        }
+    }
+}
+
 /// Range pairs of a Remap: written in the node, or the path of a .map file
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(untagged)]
@@ -292,6 +313,14 @@ pub enum Op {
         input: String,
         ranges: Vec<String>,
     },
+    Dither {
+        input: String,
+        #[serde(default, skip_serializing_if = "is_default")]
+        pattern: DitherPattern,
+        /// Shifts the pattern
+        #[serde(default, skip_serializing_if = "is_default")]
+        offset: (i64, i64),
+    },
     Not {
         input: String,
     },
@@ -371,7 +400,7 @@ pub const OP_GROUPS: &[(&str, &[&str])] = &[
     ("Sources", &["Load", "Paint", "Fill", "Gradient"]),
     ("Ranges", &["Remap", "RemapBy"]),
     ("Lightness", &["Darken", "Brighten", "Contrast", "Multiply", "Invert"]),
-    ("Masks", &["StepMask", "RangeMask", "Not", "And", "Or"]),
+    ("Masks", &["StepMask", "RangeMask", "Dither", "Not", "And", "Or"]),
     ("Composition", &["Combine"]),
     ("Geometry", &["ScaleInt", "Crop", "Tile", "Mirror", "Rotate"]),
 ];
@@ -437,6 +466,11 @@ impl Op {
             "RangeMask" => Op::RangeMask {
                 input: image,
                 ranges: vec![],
+            },
+            "Dither" => Op::Dither {
+                input: image,
+                pattern: DitherPattern::default(),
+                offset: (0, 0),
             },
             "Not" => Op::Not { input: mask },
             "And" => Op::And {
@@ -516,6 +550,7 @@ impl Op {
             | Op::Invert { input }
             | Op::StepMask { input, .. }
             | Op::RangeMask { input, .. }
+            | Op::Dither { input, .. }
             | Op::ScaleInt { input, .. }
             | Op::Crop { input, .. }
             | Op::Tile { input, .. }
@@ -558,6 +593,7 @@ impl Op {
                 | Op::Invert { input }
                 | Op::StepMask { input, .. }
                 | Op::RangeMask { input, .. }
+                | Op::Dither { input, .. }
                 | Op::ScaleInt { input, .. }
                 | Op::Crop { input, .. }
                 | Op::Tile { input, .. }
@@ -648,6 +684,7 @@ impl Op {
             | Op::Invert { input }
             | Op::StepMask { input, .. }
             | Op::RangeMask { input, .. }
+            | Op::Dither { input, .. }
             | Op::ScaleInt { input, .. }
             | Op::Crop { input, .. }
             | Op::Tile { input, .. }
@@ -690,6 +727,7 @@ impl Op {
             Op::Invert { .. } => "Invert",
             Op::StepMask { .. } => "StepMask",
             Op::RangeMask { .. } => "RangeMask",
+            Op::Dither { .. } => "Dither",
             Op::Not { .. } => "Not",
             Op::And { .. } => "And",
             Op::Or { .. } => "Or",
@@ -722,6 +760,7 @@ impl Op {
             }
             | Op::StepMask { .. }
             | Op::RangeMask { .. }
+            | Op::Dither { .. }
             | Op::Not { .. }
             | Op::And { .. }
             | Op::Or { .. } => Kind::Mask,

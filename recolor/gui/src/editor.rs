@@ -6,7 +6,7 @@ use std::path::Path;
 
 use eframe::egui::{self, Color32, Sense, SliderClamping, Vec2};
 use dpal::color_palette::PaletteMapping;
-use recolor::pipeline::{Amount, Direction, Input, MapSource, MirrorAxis, Op, PaintKind};
+use recolor::pipeline::{Amount, Direction, DitherPattern, Input, MapSource, MirrorAxis, Op, PaintKind};
 
 /// What the forms offer as choices
 pub struct Choices<'a> {
@@ -148,6 +148,15 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                 Op::RangeMask { input, ranges } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
                     row(ui, "ranges", &mut |ui| edit_range_set(ui, ranges, &choices.ranges));
+                }
+                Op::Dither {
+                    input,
+                    pattern,
+                    offset,
+                } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "pattern", &mut |ui| edit_dither_pattern(ui, pattern));
+                    row(ui, "offset", &mut |ui| edit_position(ui, offset));
                 }
                 Op::Not { input } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.masks));
@@ -396,6 +405,20 @@ fn edit_direction(ui: &mut egui::Ui, direction: &mut Direction) -> bool {
             .selectable_value(direction, Direction::Horizontal, "horizontal")
             .changed();
         ui.selectable_value(direction, Direction::Vertical, "vertical").changed() | horizontal
+    })
+    .inner
+}
+
+fn edit_dither_pattern(ui: &mut egui::Ui, pattern: &mut DitherPattern) -> bool {
+    ui.horizontal(|ui| {
+        let small = ui
+            .selectable_value(pattern, DitherPattern::Bayer4, "4×4")
+            .on_hover_text("17 levels; tiles on sizes divisible by 4")
+            .changed();
+        ui.selectable_value(pattern, DitherPattern::Bayer8, "8×8")
+            .on_hover_text("65 levels; tiles on sizes divisible by 8")
+            .changed()
+            | small
     })
     .inner
 }
