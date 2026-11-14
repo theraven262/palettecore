@@ -11,17 +11,17 @@ use eframe::egui::{
 use indexmap::IndexMap;
 use recolor::pipeline::{Kind, OP_GROUPS, Pipeline};
 
-const NODE_WIDTH: f32 = 190f32;
+const NODE_WIDTH: f32 = 260f32;
 const HEADER_HEIGHT: f32 = 24f32;
 const ROW_HEIGHT: f32 = 20f32;
 const PADDING: f32 = 6f32;
-const THUMBNAIL_SIZE: f32 = 64f32;
+const THUMBNAIL_SIZE: f32 = 128f32;
 const PORT_RADIUS: f32 = 5f32;
 /// How close to a port a dragged wire must be dropped
 const PORT_SNAP: f32 = 14f32;
 /// Spacing of automatically placed nodes
-const COLUMN_WIDTH: f32 = 250f32;
-const ROW_SPACING: f32 = 130f32;
+const COLUMN_WIDTH: f32 = 320f32;
+const ROW_SPACING: f32 = 190f32;
 
 const IMAGE_COLOR: Color32 = Color32::from_rgb(90, 170, 200);
 const MASK_COLOR: Color32 = Color32::from_rgb(210, 110, 200);
@@ -39,6 +39,15 @@ pub enum GraphAction {
     Duplicate(String),
     Delete(String),
     ToggleOutput(String),
+    /// Keep showing the node in the previews while others are selected
+    TogglePin(String),
+}
+
+/// Nodes the graph marks
+#[derive(Clone, Copy)]
+pub struct Marked<'a> {
+    pub selected: Option<&'a str>,
+    pub pinned: Option<&'a str>,
 }
 
 /// What the graph shows about a node besides its settings
@@ -181,7 +190,7 @@ pub fn show_graph(
     state: &mut GraphState,
     pipeline: &Pipeline,
     nodes: &HashMap<String, NodeState>,
-    selected: Option<&str>,
+    marked: Marked,
 ) -> Vec<GraphAction> {
     let mut actions = vec![];
     let positions = get_positions(pipeline);
@@ -231,7 +240,7 @@ pub fn show_graph(
             for (node, rect) in &rects {
                 // Lets fitting find the graph's bounds
                 ui.expand_to_include_rect(rect.expand(20f32));
-                show_node(ui, &painter, pipeline, node, *rect, &ports[node], nodes.get(*node), selected, state, &mut actions);
+                show_node(ui, &painter, pipeline, node, *rect, &ports[node], nodes.get(*node), marked, state, &mut actions);
             }
 
             // The wire being dragged follows the pointer
@@ -323,7 +332,7 @@ fn show_node(
     rect: Rect,
     ports: &Ports,
     node_state: Option<&NodeState>,
-    selected: Option<&str>,
+    marked: Marked,
     state: &mut GraphState,
     actions: &mut Vec<GraphAction>,
 ) {
@@ -346,9 +355,18 @@ fn show_node(
         });
     }
     let is_output = pipeline.outputs.contains_key(node);
+    let pinned = marked.pinned == Some(node);
     response.context_menu(|ui| {
         if ui.button("Preview").clicked() {
             actions.push(GraphAction::Open(node.to_string()));
+            ui.close();
+        }
+        let pin_label = match pinned {
+            true => "Unpin preview",
+            false => "Pin preview",
+        };
+        if ui.button(pin_label).on_hover_text("keep showing this node in the previews while editing others (P)").clicked() {
+            actions.push(GraphAction::TogglePin(node.to_string()));
             ui.close();
         }
         let output_label = match is_output {
@@ -370,7 +388,7 @@ fn show_node(
     });
 
     // Box
-    let stroke = match (selected == Some(node), node_state) {
+    let stroke = match (marked.selected == Some(node), node_state) {
         (true, _) => Stroke::new(2f32, visuals.selection.stroke.color),
         (false, Some(NodeState::Failed(_))) => Stroke::new(1.5, ERROR_COLOR),
         _ => visuals.widgets.noninteractive.bg_stroke,
@@ -440,6 +458,16 @@ fn show_node(
             "→ file",
             FontId::proportional(10f32),
             OUTPUT_COLOR,
+        );
+    }
+
+    if pinned {
+        painter.text(
+            rect.left_bottom() + Vec2::new(PADDING, -4f32),
+            egui::Align2::LEFT_BOTTOM,
+            "pinned",
+            FontId::proportional(10f32),
+            visuals.selection.stroke.color,
         );
     }
 

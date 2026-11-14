@@ -41,14 +41,19 @@ map or palette it reads, in another program updates the window too.
   another to connect (dropping an optional input on nothing disconnects
   it); drag nodes to move them; Delete removes the selected node;
   double-click opens its preview. Ctrl+scroll zooms, dragging the
-  background pans.
+  background pans. The **preview pane** beside the graph shows the
+  selected node.
+- **Pinning:** P, a node's context menu or the Pin button keeps one node
+  in the previews while you select and edit others, to watch a result
+  further down while changing settings before it.
 - **Inspector:** the selected node's name and settings, and whether it is
   written to a file.
 - **Preview:** zoomable (Ctrl+scroll); point at a pixel to see its index,
   range and real lightness. Masks of the same size can be drawn over an
   image. **Wrap** repeats the image over the whole view to check how it
   tiles; scroll or drag to move it (the middle button while painting).
-- **Painting:** select a Paint node and open the Preview. Pencil (B),
+- **Painting:** select a Paint node (with nothing pinned) and open the
+  Preview. Pencil (B),
   eraser (E; the right button erases with any tool), fill (G: the connected
   pixels of one range in what is shown, or of one value on the layer alone;
   Shift fills all of them), line (L), rectangle (R; Shift for the outline)

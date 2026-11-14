@@ -18,7 +18,7 @@ use recolor::pipeline::{
 };
 
 use crate::editor::{self, Choices};
-use crate::graph::{self, GraphAction, GraphState, NodeState};
+use crate::graph::{self, GraphAction, GraphState, Marked, NodeState};
 use crate::paint::{self, Canvas, PaintAction, PaintState, Tool};
 use crate::view::{ViewState, show_view};
 
@@ -118,9 +118,18 @@ pub struct Document {
     session: Session,
     textures: HashMap<String, Textures>,
     selected: Option<String>,
+    /// Shown in the previews instead of the selected node, so one node can
+    /// be watched while others are edited
+    pinned: Option<String>,
     overlay: Option<String>,
     /// Zoom and tiling of the preview
     image_view: ViewState,
+    /// Node the preview showed last, to fit a newly shown one
+    image_view_node: Option<String>,
+    /// Whether the graph has a preview beside it
+    show_pane: bool,
+    pane_view: ViewState,
+    pane_view_node: Option<String>,
     /// Pixel under the pointer in the preview, from the previous frame
     hovered: Option<(usize, usize)>,
     last_poll: Option<Instant>,
@@ -160,8 +169,13 @@ impl Document {
             session: Session::new(&base_dir),
             textures: HashMap::new(),
             selected: None,
+            pinned: None,
             overlay: None,
             image_view: ViewState::default(),
+            image_view_node: None,
+            show_pane: true,
+            pane_view: ViewState::default(),
+            pane_view_node: None,
             hovered: None,
             last_poll: None,
             title: String::new(),
@@ -261,7 +275,9 @@ impl Document {
                 .next()
                 .or(self.order.last())
                 .cloned();
-            self.image_view.request_fit();
+        }
+        if !self.pinned.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
+            self.pinned = None;
         }
         if !self.overlay.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
             self.overlay = None;
@@ -351,10 +367,14 @@ impl Document {
         match action {
             GraphAction::Select(node) => self.selected = Some(node),
             GraphAction::Open(node) => {
+                // Previewing another node ends a pin
+                if self.pinned.as_ref().is_some_and(|pinned| *pinned != node) {
+                    self.pinned = None;
+                }
                 self.selected = Some(node);
                 self.view = View::Preview;
-                self.image_view.request_fit();
             }
+            GraphAction::TogglePin(node) => self.toggle_pin(node),
             GraphAction::Move { node, position } => {
                 self.apply_change(&format!("move {node}"), |pipeline| {
                     pipeline.layout.insert(node, position);
@@ -432,6 +452,21 @@ impl Document {
         if self.selected.as_deref() == Some(node) {
             self.selected = None;
         }
+        if self.pinned.as_deref() == Some(node) {
+            self.pinned = None;
+        }
+    }
+
+    fn toggle_pin(&mut self, node: String) {
+        self.pinned = match self.pinned.as_ref() == Some(&node) {
+            true => None,
+            false => Some(node),
+        };
+    }
+
+    /// The node the previews show: the pinned one, otherwise the selected
+    fn get_shown_node(&self) -> Option<String> {
+        self.pinned.clone().or_else(|| self.selected.clone())
     }
 
     fn rename_node(&mut self, old: &str, new: &str) {
@@ -443,6 +478,9 @@ impl Document {
                 self.selected = Some(new.to_string());
                 if self.overlay.as_deref() == Some(old) {
                     self.overlay = Some(new.to_string());
+                }
+                if self.pinned.as_deref() == Some(old) {
+                    self.pinned = Some(new.to_string());
                 }
             }
             Err(problem) => self.rename_problem = Some(problem),
@@ -678,6 +716,12 @@ impl Document {
             && let Some(node) = self.selected.clone()
         {
             self.delete_node(&node);
+        }
+        if self.view == View::Graph
+            && ctx.input(|input| input.key_pressed(Key::P))
+            && let Some(node) = self.selected.clone()
+        {
+            self.toggle_pin(node);
         }
     }
 
@@ -1021,7 +1065,6 @@ impl Document {
             && self.selected.as_ref() != Some(&node)
         {
             self.selected = Some(node);
-            self.image_view.request_fit();
         }
     }
 
@@ -1067,10 +1110,14 @@ impl Document {
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
         self.hovered = None;
-        let Some(node) = self.selected.clone() else {
+        let Some(node) = self.get_shown_node() else {
             ui.weak("no node selected");
             return;
         };
+        if self.image_view_node.as_ref() != Some(&node) {
+            self.image_view.request_fit();
+            self.image_view_node = Some(node.clone());
+        }
         match self.session.get_result(&node) {
             Some(Err(error @ NodeError::MissingParam { .. })) => {
                 ui.weak(format!("{node}: {error}. Set it in the header, or choose a batch folder to preview its first file."));
@@ -1108,6 +1155,58 @@ impl Document {
         self.hovered = show_view(ui, &mut self.image_view, width, height, &shown, false, |_, _, _, _| ());
     }
 
+
+    /// Pins the shown node, or unpins it
+    fn show_pin_button(&mut self, ui: &mut egui::Ui, node: &str) {
+        let pinned = self.pinned.as_deref() == Some(node);
+        let label = match pinned {
+            true => "Unpin",
+            false => "Pin",
+        };
+        if ui
+            .selectable_label(pinned, label)
+            .on_hover_text("keep showing this node while selecting and editing others (P in the graph)")
+            .clicked()
+        {
+            self.toggle_pin(node.to_string());
+        }
+    }
+
+    /// The preview beside the graph: the shown node's result, without
+    /// painting
+    fn show_pane(&mut self, ui: &mut egui::Ui) {
+        self.hovered = None;
+        let Some(node) = self.get_shown_node() else {
+            ui.weak("no node selected");
+            return;
+        };
+        if self.pane_view_node.as_ref() != Some(&node) {
+            self.pane_view.request_fit();
+            self.pane_view_node = Some(node.clone());
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&node);
+            self.show_pin_button(ui, &node);
+            self.pane_view.show_controls(ui);
+        });
+        match self.session.get_result(&node) {
+            Some(Err(error @ NodeError::Failed(_))) => {
+                ui.colored_label(ERROR_COLOR, error.to_string());
+                return;
+            }
+            Some(Err(error)) => {
+                ui.weak(error.to_string());
+                return;
+            }
+            _ => (),
+        }
+        let Some(textures) = self.textures.get(&node) else {
+            ui.weak("no result yet");
+            return;
+        };
+        let (width, height) = (textures.width, textures.height);
+        self.hovered = show_view(ui, &mut self.pane_view, width, height, &[&textures.view], false, |_, _, _, _| ());
+    }
 
     /// The preview of a Paint node: a canvas painting its layer
     fn show_paint_canvas(&mut self, ui: &mut egui::Ui, node: &str) {
@@ -1336,6 +1435,7 @@ impl Document {
         // Wraps onto more rows in a narrow window instead of running under
         // the side panels
         ui.horizontal_wrapped(|ui| {
+            self.show_pin_button(ui, node);
             self.image_view.show_controls(ui);
             if is_image {
                 ui.separator();
@@ -1420,7 +1520,13 @@ impl Document {
         ui.separator();
         self.show_output_settings(ui, &node);
         ui.separator();
-        self.show_pixel(ui, &node);
+        // The pixel under the pointer, of whichever node the preview shows
+        if let Some(shown) = self.get_shown_node() {
+            if shown != node {
+                ui.weak(format!("in {shown}:"));
+            }
+            self.show_pixel(ui, &shown);
+        }
     }
 
     /// Whether and where the node is written by Run and Batch
@@ -1493,7 +1599,11 @@ impl Document {
                 (node.clone(), state)
             })
             .collect();
-        let actions = graph::show_graph(ui, &mut self.graph, pipeline, &nodes, self.selected.as_deref());
+        let marked = Marked {
+            selected: self.selected.as_deref(),
+            pinned: self.pinned.as_deref(),
+        };
+        let actions = graph::show_graph(ui, &mut self.graph, pipeline, &nodes, marked);
         for action in actions {
             self.apply_graph_action(action);
         }
@@ -1631,6 +1741,12 @@ impl Document {
                 egui::ScrollArea::vertical().show(ui, |ui| self.show_inspector(ui));
             });
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.view == View::Graph && self.show_pane {
+                egui::Panel::right("pane")
+                    .resizable(true)
+                    .default_size(360f32)
+                    .show(ui, |ui| self.show_pane(ui));
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.view, View::Graph, "Graph");
                 ui.selectable_value(&mut self.view, View::Preview, "Preview");
@@ -1639,7 +1755,8 @@ impl Document {
                     if ui.button("Fit").clicked() {
                         self.graph.fit();
                     }
-                    ui.weak("right-click to add · drag ports to connect · Delete removes · double-click previews");
+                    ui.checkbox(&mut self.show_pane, "Preview pane");
+                    ui.weak("right-click to add · drag ports to connect · Delete removes · P pins · double-click previews");
                 }
             });
             match self.view {
