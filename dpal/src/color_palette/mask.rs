@@ -140,6 +140,33 @@ impl IndexedImage {
         }
     }
 
+    /// Pixels that are not fully transparent
+    pub fn make_alpha_mask(&self) -> Mask {
+        Mask {
+            width: self.width,
+            height: self.height,
+            inner: self.pixels.iter().map(|pixel| pixel.alpha > 0f32).collect(),
+        }
+    }
+
+    /// Opaque where `mask` is set, fully transparent elsewhere; the indices
+    /// stay, so transparent pixels keep their color for later use
+    pub fn apply_alpha_mask(mut self, mask: &Mask) -> Result<IndexedImage, PaletteError> {
+        if (mask.width, mask.height) != (self.width, self.height) {
+            return Err(ImageError::DimensionMismatch {
+                operation: "apply_alpha_mask",
+                expected: (self.width, self.height),
+                found: (mask.width, mask.height),
+            }
+            .into());
+        }
+        self.pixels
+            .iter_mut()
+            .zip(&mask.inner)
+            .for_each(|(pixel, set)| pixel.alpha = if *set { 1f32 } else { 0f32 });
+        Ok(self)
+    }
+
     /// Pixels belonging to any of `ranges`
     pub fn make_range_mask(&self, ranges: &[RangeId]) -> Mask {
         Mask {
