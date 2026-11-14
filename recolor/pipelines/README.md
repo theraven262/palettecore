@@ -151,10 +151,12 @@ operations.
 | `StepMask` | `input, lightness` | set where real lightness < `lightness` (0–1) |
 | `RangeMask` | `input, ranges: [...]` | set where the pixel belongs to one of `ranges` |
 | `Dither` | `input, pattern: Bayer4\|Bayer8` (optional, default `Bayer4`), `offset: (x, y)` (optional) | set where real lightness / 100 is above an ordered-dither threshold, so the share of set pixels follows the lightness; transparent pixels are not set. The pattern is fixed to pixel positions, so results repeat exactly and tile when the image size is divisible by the pattern size (4 or 8); `offset` shifts it |
+| `AlphaMask` | `input` | set where the pixel is not fully transparent |
 | `Not` | `input` | inverted mask |
 | `And` / `Or` | `input, with` | intersection / union |
 | **Composition** | | |
 | `Combine` | `base, over, mask` (optional) | `over` wherever `mask` is set (everywhere without a mask) and `over` covers the pixel |
+| `SetAlpha` | `input, mask` | opaque where `mask` is set, fully transparent elsewhere; the indices are kept. Outputs with transparency are saved as RGBA |
 | **Geometry** | | |
 | `ScaleInt` | `input, factor` | each pixel repeated `factor`× in both directions |
 | `Crop` | `input, x, y, width, height` | region; must lie inside the image |

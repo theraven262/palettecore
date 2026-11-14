@@ -643,6 +643,12 @@ fn evaluate_op(
             pattern,
             offset,
         } => Value::Mask(create_dither_mask(get_image(input), *pattern, *offset)),
+        Op::AlphaMask { input } => Value::Mask(get_image(input).make_alpha_mask()),
+        Op::SetAlpha { input, mask } => {
+            let image = get_image(input);
+            let mask = place_mask(mask, image.get_width(), image.get_height());
+            Value::Image(image.clone().apply_alpha_mask(&mask).map_err(wrap_error)?)
+        }
         Op::Not { input } => Value::Mask(get_mask(input).clone().invert()),
         Op::And { input, with } => Value::Mask(
             get_mask(input)

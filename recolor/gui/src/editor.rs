@@ -163,6 +163,13 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                     row(ui, "pattern", &mut |ui| edit_dither_pattern(ui, pattern));
                     row(ui, "offset", &mut |ui| edit_position(ui, offset));
                 }
+                Op::AlphaMask { input } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                }
+                Op::SetAlpha { input, mask } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
+                    row(ui, "mask", &mut |ui| edit_input(ui, "mask", mask, &choices.masks));
+                }
                 Op::Not { input } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.masks));
                 }

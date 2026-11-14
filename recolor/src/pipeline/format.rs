@@ -327,6 +327,10 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "is_default")]
         offset: (i64, i64),
     },
+    /// Set where the input is not fully transparent
+    AlphaMask {
+        input: String,
+    },
     Not {
         input: String,
     },
@@ -339,6 +343,10 @@ pub enum Op {
         with: Input,
     },
     // Composition
+    SetAlpha {
+        input: String,
+        mask: Input,
+    },
     Combine {
         base: String,
         over: Input,
@@ -406,8 +414,8 @@ pub const OP_GROUPS: &[(&str, &[&str])] = &[
     ("Sources", &["Load", "Paint", "Fill", "Gradient"]),
     ("Ranges", &["Remap", "RemapBy"]),
     ("Lightness", &["Darken", "Brighten", "Contrast", "Multiply", "Invert", "Noise"]),
-    ("Masks", &["StepMask", "RangeMask", "Dither", "Not", "And", "Or"]),
-    ("Composition", &["Combine"]),
+    ("Masks", &["StepMask", "RangeMask", "Dither", "AlphaMask", "Not", "And", "Or"]),
+    ("Composition", &["Combine", "SetAlpha"]),
     ("Geometry", &["ScaleInt", "Crop", "Tile", "Mirror", "Rotate"]),
 ];
 
@@ -482,6 +490,11 @@ impl Op {
                 input: image,
                 pattern: DitherPattern::default(),
                 offset: (0, 0),
+            },
+            "AlphaMask" => Op::AlphaMask { input: image },
+            "SetAlpha" => Op::SetAlpha {
+                input: image,
+                mask: Input::Name(mask),
             },
             "Not" => Op::Not { input: mask },
             "And" => Op::And {
@@ -562,6 +575,7 @@ impl Op {
             | Op::StepMask { input, .. }
             | Op::RangeMask { input, .. }
             | Op::Dither { input, .. }
+            | Op::AlphaMask { input }
             | Op::ScaleInt { input, .. }
             | Op::Crop { input, .. }
             | Op::Tile { input, .. }
@@ -575,6 +589,9 @@ impl Op {
             }
             Op::Multiply { input, by, .. } | Op::RemapBy { input, by } => {
                 vec![slot("input", input, Image), slot("by", by.get_node(), Image)]
+            }
+            Op::SetAlpha { input, mask } => {
+                vec![slot("input", input, Image), slot("mask", mask.get_node(), Mask)]
             }
             Op::Not { input } => vec![slot("input", input, Mask)],
             Op::And { input, with } | Op::Or { input, with } => {
@@ -606,6 +623,8 @@ impl Op {
                 | Op::StepMask { input, .. }
                 | Op::RangeMask { input, .. }
                 | Op::Dither { input, .. }
+                | Op::AlphaMask { input }
+                | Op::SetAlpha { input, .. }
                 | Op::ScaleInt { input, .. }
                 | Op::Crop { input, .. }
                 | Op::Tile { input, .. }
@@ -641,6 +660,7 @@ impl Op {
             (Op::Multiply { by, .. } | Op::RemapBy { by, .. }, "by") => set_node(by),
             (Op::And { with, .. } | Op::Or { with, .. }, "with") => set_node(with),
             (Op::Combine { over, .. }, "over") => set_node(over),
+            (Op::SetAlpha { mask, .. }, "mask") => set_node(mask),
             (Op::Paint { reference, .. }, "reference") => *reference = Some(node.to_string()),
             (Op::Combine { mask, .. }, "mask") => match mask {
                 Some(input) => set_node(input),
@@ -704,11 +724,13 @@ impl Op {
             | Op::StepMask { input, .. }
             | Op::RangeMask { input, .. }
             | Op::Dither { input, .. }
+            | Op::AlphaMask { input }
             | Op::ScaleInt { input, .. }
             | Op::Crop { input, .. }
             | Op::Tile { input, .. }
             | Op::Mirror { input, .. }
             | Op::Rotate { input, .. } => vec![(input, Image)],
+            Op::SetAlpha { input, mask } => vec![(input, Image), (mask.get_node(), Mask)],
             Op::Darken { input, amount }
             | Op::Brighten { input, amount }
             | Op::Contrast { input, amount, .. }
@@ -749,6 +771,8 @@ impl Op {
             Op::StepMask { .. } => "StepMask",
             Op::RangeMask { .. } => "RangeMask",
             Op::Dither { .. } => "Dither",
+            Op::AlphaMask { .. } => "AlphaMask",
+            Op::SetAlpha { .. } => "SetAlpha",
             Op::Not { .. } => "Not",
             Op::And { .. } => "And",
             Op::Or { .. } => "Or",
@@ -782,6 +806,7 @@ impl Op {
             | Op::StepMask { .. }
             | Op::RangeMask { .. }
             | Op::Dither { .. }
+            | Op::AlphaMask { .. }
             | Op::Not { .. }
             | Op::And { .. }
             | Op::Or { .. } => Kind::Mask,
