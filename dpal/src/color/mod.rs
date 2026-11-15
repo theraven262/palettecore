@@ -74,6 +74,12 @@ impl ConvertibleColor {
         }
     }
 
+    /// 8-bit sRGB with alpha, as the color is saved
+    pub fn get_rgba8(&self) -> [u8; 4] {
+        let Rgba(components) = Rgba::<f32>::from(*self);
+        components.map(|component| (component.clamp(0f32, 1f32) * 255f32).round() as u8)
+    }
+
     pub fn set_alpha(mut self, value: &f32) -> Self {
         self.inner.alpha = *value;
         self

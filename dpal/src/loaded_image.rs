@@ -2,6 +2,7 @@ use std::path::Path;
 
 use image::{ImageReader, Rgba32FImage};
 
+use crate::color::ConvertibleColor;
 use crate::error::{ImageError, PaletteError};
 
 pub struct LoadedImage {
@@ -28,5 +29,10 @@ impl LoadedImage {
 
     pub fn get_height(&self) -> usize {
         self.image.height() as usize
+    }
+
+    /// Every pixel's color, row by row: a palette image's colors by index
+    pub fn get_colors(&self) -> Vec<ConvertibleColor> {
+        self.image.pixels().map(|color| ConvertibleColor::from(*color)).collect()
     }
 }

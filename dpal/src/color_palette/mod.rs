@@ -21,8 +21,8 @@ pub use crate::placement::Placement;
 pub use mapping::PaletteMapping;
 pub use mask::{Mask, MaskType};
 pub use range::{
-    PaletteIndex, PaletteRange, PaletteRangeName, RangeField, RangeId, RangeSelector, RangeSet,
-    StoredRange,
+    PaletteIndex, PaletteRange, PaletteRangeName, RangeDefinition, RangeField, RangeId,
+    RangeSelector, RangeSet, StoredRange,
 };
 pub use save::ImageFormat;
 pub use transform::{Amounts, LightnessOp, Transform};

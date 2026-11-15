@@ -139,19 +139,68 @@ pub struct RangeSet {
     core_of: Vec<RangeId>,
 }
 
+/// A range as an editor holds it: every index listed on its own
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RangeDefinition {
+    pub name: String,
+    pub core: Vec<usize>,
+    pub darker: Vec<usize>,
+    pub lighter: Vec<usize>,
+    pub dark_name: Option<String>,
+}
+
+impl RangeDefinition {
+    /// Reads a definition file without checking it, so that broken
+    /// definitions can be shown and fixed; `RangeSet::load` reports the
+    /// problems. Reversed spans are read the right way round and single
+    /// indices as themselves
+    pub fn load_all(path: &Path) -> Result<Vec<RangeDefinition>, PaletteConstructionError> {
+        let expand = |spans: &[Vec<u32>]| -> Vec<usize> {
+            let mut indices: Vec<usize> = spans
+                .iter()
+                // An empty span adds nothing
+                .filter_map(|span| Some(*span.iter().min()? as usize..=*span.iter().max()? as usize))
+                .flatten()
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            indices
+        };
+        Ok(RangeSet::read_stored(path)?
+            .iter()
+            .map(|range| RangeDefinition {
+                name: range.name.clone(),
+                core: expand(&range.colors),
+                darker: expand(range.darker.as_deref().unwrap_or_default()),
+                lighter: expand(range.lighter.as_deref().unwrap_or_default()),
+                dark_name: range.dark_name.clone(),
+            })
+            .collect())
+    }
+
+    /// Core colors plus the darker and lighter extensions, each once
+    pub fn get_members(&self) -> Vec<usize> {
+        let mut members: Vec<usize> = self.core.iter().chain(&self.darker).chain(&self.lighter).copied().collect();
+        members.sort_unstable();
+        members.dedup();
+        members
+    }
+}
+
 impl RangeSet {
     pub fn load(path: &Path, palette_len: usize) -> Result<Self, PaletteConstructionError> {
+        RangeSet::create_from(&RangeSet::read_stored(path)?, palette_len)
+    }
+
+    fn read_stored(path: &Path) -> Result<Vec<StoredRange>, PaletteConstructionError> {
         let source = fs::read_to_string(path).map_err(|error| {
             PaletteConstructionError::DefinitionPathError {
                 inner: format!("{}: {error}", path.display()),
             }
         })?;
-        let stored: Vec<StoredRange> = ron::from_str(&source).map_err(|error| {
-            PaletteConstructionError::DefinitionReadError {
-                inner: format!("{}: {error}", path.display()),
-            }
-        })?;
-        RangeSet::create_from(&stored, palette_len)
+        ron::from_str(&source).map_err(|error| PaletteConstructionError::DefinitionReadError {
+            inner: format!("{}: {error}", path.display()),
+        })
     }
 
     pub fn create_from(
@@ -358,6 +407,23 @@ mod tests {
             PaletteConstructionError::InvalidDefinition { problems } => problems,
             other => panic!("unexpected error {other:?}"),
         })
+    }
+
+    #[test]
+    fn definitions_read_broken_files_leniently() {
+        let path = std::env::temp_dir().join(format!("dpal-definitions-{}.ranges", std::process::id()));
+        fs::write(
+            &path,
+            r#"[(name: "A", colors: [[3, 0], [9], [2, 4]], darker: Some([[7, 8]]), dark_name: Some("B")),
+                (name: "B", colors: [])]"#,
+        )
+        .unwrap();
+        let definitions = RangeDefinition::load_all(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(definitions[0].core, [0, 1, 2, 3, 4, 9]);
+        assert_eq!(definitions[0].get_members(), [0, 1, 2, 3, 4, 7, 8, 9]);
+        assert_eq!(definitions[0].dark_name.as_deref(), Some("B"));
+        assert!(definitions[1].core.is_empty());
     }
 
     #[test]
