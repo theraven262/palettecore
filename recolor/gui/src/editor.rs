@@ -194,6 +194,7 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                     y,
                     width,
                     height,
+                    wrap,
                 } => {
                     row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.images));
                     row(ui, "x, y", &mut |ui| {
@@ -205,6 +206,11 @@ pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
                     });
                     row(ui, "width", &mut |ui| edit_size(ui, width));
                     row(ui, "height", &mut |ui| edit_size(ui, height));
+                    row(ui, "wrap", &mut |ui| {
+                        ui.checkbox(wrap, "")
+                            .on_hover_text("continue across the edges from the opposite side")
+                            .changed()
+                    });
                 }
                 Op::Tile {
                     input,

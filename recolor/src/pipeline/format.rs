@@ -360,10 +360,15 @@ pub enum Op {
     },
     Crop {
         input: String,
-        x: usize,
-        y: usize,
+        /// May be negative while wrapping
+        x: i64,
+        y: i64,
         width: usize,
         height: usize,
+        /// The region continues across the edges from the opposite side
+        /// instead of having to lie inside the image
+        #[serde(default, skip_serializing_if = "is_default")]
+        wrap: bool,
     },
     Tile {
         input: String,
@@ -520,6 +525,7 @@ impl Op {
                 y: 0,
                 width: 32,
                 height: 32,
+                wrap: false,
             },
             "Tile" => Op::Tile {
                 input: image,

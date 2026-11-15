@@ -164,7 +164,7 @@ operations.
 | `SetAlpha` | `input, mask` | opaque where `mask` is set, fully transparent elsewhere; the indices are kept. Outputs with transparency are saved as RGBA |
 | **Geometry** | | |
 | `ScaleInt` | `input, factor` | each pixel repeated `factor`× in both directions |
-| `Crop` | `input, x, y, width, height` | region; must lie inside the image |
+| `Crop` | `input, x, y, width, height, wrap` (optional, default false) | region; must lie inside the image. With `wrap: true` it continues across the edges from the opposite side, so it can start anywhere (negative `x`, `y` too) and be larger than the image |
 | `Tile` | `input, width, height, at` (optional) | image repeated over a new canvas, its corner at `at` |
 | `Mirror` | `input, axis: Horizontal\|Vertical` | flipped left/right or top/bottom |
 | `Rotate` | `input, quarter_turns` | rotated clockwise by 90° steps (negative turns rotate counter-clockwise) |

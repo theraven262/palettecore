@@ -683,11 +683,27 @@ fn evaluate_op(
             y,
             width,
             height,
-        } => Value::Image(
-            get_image(input)
-                .crop(*x, *y, *width, *height)
-                .map_err(wrap_error)?,
-        ),
+            wrap,
+        } => {
+            let image = get_image(input);
+            Value::Image(match (*wrap, usize::try_from(*x), usize::try_from(*y)) {
+                // The image tiled so that (x, y) lands on the corner
+                (true, _, _) => image.tile(*width, *height, -*x, -*y),
+                (false, Ok(x), Ok(y)) if x + width <= image.get_width() && y + height <= image.get_height() => {
+                    image.crop(x, y, *width, *height)
+                }
+                (false, _, _) => {
+                    return Err(format!(
+                        "the region {x}, {y} to {}, {} lies outside the {}x{} image; wrap lets it continue across the edges",
+                        x + *width as i64,
+                        y + *height as i64,
+                        image.get_width(),
+                        image.get_height()
+                    ));
+                }
+            }
+            .map_err(wrap_error)?)
+        }
         Op::Tile {
             input,
             width,
