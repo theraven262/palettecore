@@ -4,6 +4,7 @@ pub mod error;
 mod geometry;
 pub mod indexed_image;
 mod loaded_image;
+pub mod palette_edit;
 mod placement;
 
 pub use loaded_image::LoadedImage;

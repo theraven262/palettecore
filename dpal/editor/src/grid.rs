@@ -3,7 +3,8 @@
 
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-use crate::app::{COLUMNS, ERROR_COLOR, Interaction, Model, Pick, Role, Tool};
+use crate::app::{COLUMNS, ERROR_COLOR};
+use crate::model::{Interaction, Mode, Model, Pick, Role, Tool};
 
 pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
     let len = model.swatches.len();
@@ -39,6 +40,16 @@ pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
                 text_color,
             );
         }
+        // The selected step's weight, as a bar along the bottom
+        if let Some(weight) = model.get_shown_weight(index).filter(|weight| *weight > 0f32) {
+            let height = (cell * 0.14).max(3f32);
+            let bar = Rect::from_min_size(
+                Pos2::new(cell_rect.left(), cell_rect.bottom() - height),
+                Vec2::new(cell_rect.width() * weight, height),
+            );
+            painter.rect_filled(bar.expand(1f32), 0f32, egui::Color32::BLACK);
+            painter.rect_filled(bar, 0f32, egui::Color32::WHITE);
+        }
         // In no range's core colors, or in several
         if model.owners[index].len() != 1 && !model.definitions.is_empty() {
             let corners = cell_rect.shrink(cell * 0.2);
@@ -67,6 +78,12 @@ pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
         }
     }
 
+    if let Some(index) = model.picked_index.filter(|_| model.mode == Mode::Colors) {
+        let cell_rect = get_cell(index);
+        painter.rect_stroke(cell_rect, 0f32, Stroke::new(3f32, egui::Color32::BLACK), StrokeKind::Inside);
+        painter.rect_stroke(cell_rect.shrink(1f32), 0f32, Stroke::new(1.5, egui::Color32::WHITE), StrokeKind::Inside);
+    }
+
     let mut interaction = Interaction::default();
     let get_index = |position: Pos2| {
         let offset = (position - rect.min) / cell;
@@ -80,6 +97,11 @@ pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
     }
     match model.tool {
         Tool::Select => {
+            if let Some(index) = hovered
+                && response.clicked()
+            {
+                interaction.clicked = Some(index);
+            }
             if let Some(index) = hovered
                 && response.clicked()
                 && let Some(range) = model.owners[index].first()

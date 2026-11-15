@@ -1,13 +1,15 @@
-//! Window state: the palette and its ranges, loaded from files, edited, and
-//! reloaded when they change on disk
+//! Window state: files loaded, edited, saved and reloaded when they change
+//! on disk, and the history of edits
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use dpal::LoadedImage;
 use dpal::color_palette::{PaletteConstructionError, PaletteError, RangeDefinition, RangeSet};
+use dpal::palette_edit::{Operation, PaletteEdit, PaletteFormat, Setting, Step, save_colors};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
+
+use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
@@ -17,8 +19,15 @@ const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S)
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 const REDO_Y: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
-const TOOLS: [(Tool, Key, &str, &str); 4] = [
-    (Tool::Select, Key::V, "Select", "click a color to select its range; Ctrl+click to compare"),
+type ToolEntry = (Tool, Key, &'static str, &'static str);
+const SELECT: ToolEntry = (
+    Tool::Select,
+    Key::V,
+    "Select",
+    "click a color to select its range; Ctrl+click to compare",
+);
+const RANGE_TOOLS: [ToolEntry; 4] = [
+    SELECT,
     (
         Tool::Core,
         Key::C,
@@ -33,214 +42,35 @@ const TOOLS: [(Tool, Key, &str, &str); 4] = [
     ),
     (Tool::Erase, Key::X, "Erase", "remove colors from the selected range"),
 ];
-
-/// One palette color as shown
-pub struct Swatch {
-    pub color: Color32,
-    /// Perceived lightness, as dpal quantises by it
-    pub lightness: f32,
-}
-
-/// How an index belongs to a range
-#[derive(Clone, Copy, PartialEq)]
-pub enum Role {
-    Core,
-    Darker,
-    Lighter,
-}
-
-/// What the grid does with the pointer
-#[derive(Clone, Copy, PartialEq)]
-pub enum Tool {
-    Select,
-    Core,
-    Extend,
-    Erase,
-}
-
-/// What a view hands back: the hovered index, a range picked by a click
-/// and indices painted with a tool
-#[derive(Default)]
-pub struct Interaction {
-    pub hovered: Option<usize>,
-    pub picked: Option<Pick>,
-    pub painted: Vec<usize>,
-    /// A button is held over the grid with a painting tool
-    pub stroke: bool,
-    /// Painting with the secondary button, which erases
-    pub erase: bool,
-}
-
-pub enum Pick {
-    Select(usize),
-    /// Ctrl+click: add the range to the chart, or remove it
-    Compare(usize),
-}
-
-/// Everything the views read
-pub struct Model {
-    pub swatches: Vec<Swatch>,
-    pub definitions: Vec<RangeDefinition>,
-    /// Ranges whose core colors contain each index; exactly one when valid
-    pub owners: Vec<Vec<usize>>,
-    pub selected: Option<usize>,
-    pub compared: BTreeSet<usize>,
-    pub tool: Tool,
-    pub show_lightness: bool,
-    pub show_indices: bool,
-    pub dim_extensions: bool,
-}
-
-impl Model {
-    pub fn get_role(&self, range: usize, index: usize) -> Option<Role> {
-        let definition = &self.definitions[range];
-        if definition.core.contains(&index) {
-            Some(Role::Core)
-        } else if definition.darker.contains(&index) {
-            Some(Role::Darker)
-        } else if definition.lighter.contains(&index) {
-            Some(Role::Lighter)
-        } else {
-            None
-        }
-    }
-
-    /// Members of the range inside the palette, darkest first; ties in
-    /// index order, as dpal orders them
-    pub fn get_members_by_lightness(&self, range: usize) -> Vec<usize> {
-        let mut members: Vec<usize> = self.definitions[range]
-            .get_members()
-            .into_iter()
-            .filter(|index| *index < self.swatches.len())
-            .collect();
-        members.sort_by(|a, b| {
-            self.swatches[*a]
-                .lightness
-                .total_cmp(&self.swatches[*b].lightness)
-                .then(a.cmp(b))
-        });
-        members
-    }
-
-    /// The color drawn for a member: extensions faded towards the
-    /// background when asked, the core never
-    pub fn get_shown_color(&self, range: usize, index: usize, background: Color32) -> Color32 {
-        let color = self.swatches[index].color;
-        match (self.dim_extensions, self.get_role(range, index)) {
-            (true, Some(Role::Darker | Role::Lighter)) => color.lerp_to_gamma(background, 0.6),
-            _ => color,
-        }
-    }
-
-    /// Text over a color: dark on light colors, light on dark ones, faded
-    pub fn get_text_color(&self, index: usize) -> Color32 {
-        match self.swatches[index].lightness > 60f32 {
-            true => Color32::from_black_alpha(150),
-            false => Color32::from_white_alpha(150),
-        }
-    }
-
-    /// The color's index, lightness and value, and the ranges it is in
-    pub fn describe(&self, index: usize) -> (String, String) {
-        let swatch = &self.swatches[index];
-        let [red, green, blue, _] = swatch.color.to_array();
-        let ranges: Vec<String> = (0..self.definitions.len())
-            .filter_map(|range| {
-                let role = match self.get_role(range, index)? {
-                    Role::Core => "",
-                    Role::Darker => " (darker)",
-                    Role::Lighter => " (lighter)",
-                };
-                Some(format!("{}{role}", self.definitions[range].name))
-            })
-            .collect();
-        (
-            format!("index {index} · lightness {:.1} · #{red:02x}{green:02x}{blue:02x}", swatch.lightness),
-            match ranges.is_empty() {
-                true => "in no range".to_string(),
-                false => format!("in {}", ranges.join(", ")),
-            },
-        )
-    }
-
-    /// Mean lightness of the range's core colors, which splits its
-    /// extensions into darker and lighter ones
-    fn get_core_lightness(&self, range: usize) -> f32 {
-        let core: Vec<f32> = self.definitions[range]
-            .core
-            .iter()
-            .filter_map(|index| self.swatches.get(*index))
-            .map(|swatch| swatch.lightness)
-            .collect();
-        match core.is_empty() {
-            true => 50f32,
-            false => core.iter().sum::<f32>() / core.len() as f32,
-        }
-    }
-
-    /// Applies a painting tool to one index of `range`
-    fn apply_tool(&mut self, tool: Tool, range: usize, index: usize) {
-        let remove = |indices: &mut Vec<usize>| indices.retain(|other| *other != index);
-        let insert = |indices: &mut Vec<usize>| {
-            if let Err(position) = indices.binary_search(&index) {
-                indices.insert(position, index);
-            }
-        };
-        match tool {
-            Tool::Select => (),
-            Tool::Core => {
-                for definition in &mut self.definitions {
-                    remove(&mut definition.core);
-                }
-                let definition = &mut self.definitions[range];
-                remove(&mut definition.darker);
-                remove(&mut definition.lighter);
-                insert(&mut definition.core);
-            }
-            // The range's own core colors stay as they are, so a stroke
-            // across them does not leave them without a range
-            Tool::Extend if self.definitions[range].core.contains(&index) => (),
-            Tool::Extend => {
-                let darker = self.swatches[index].lightness < self.get_core_lightness(range);
-                let definition = &mut self.definitions[range];
-                remove(&mut definition.darker);
-                remove(&mut definition.lighter);
-                insert(match darker {
-                    true => &mut definition.darker,
-                    false => &mut definition.lighter,
-                });
-            }
-            Tool::Erase => {
-                let definition = &mut self.definitions[range];
-                remove(&mut definition.core);
-                remove(&mut definition.darker);
-                remove(&mut definition.lighter);
-            }
-        }
-    }
-
-    /// Keeps the selected and compared ranges among the definitions
-    fn fix_selection(&mut self) {
-        let count = self.definitions.len();
-        if self.selected.is_some_and(|range| range >= count) {
-            self.selected = count.checked_sub(1);
-        }
-        self.compared.retain(|range| *range < count);
-        if self.selected.is_none() && count > 0 {
-            self.selected = Some(0);
-        }
-    }
-
-    /// Follows ranges to their new positions; `None` drops them
-    fn move_selection(&mut self, get_position: impl Fn(usize) -> Option<usize>) {
-        self.selected = self.selected.and_then(&get_position);
-        self.compared = self.compared.iter().filter_map(|range| get_position(*range)).collect();
-        self.fix_selection();
-    }
-}
+const COLOR_TOOLS: [ToolEntry; 2] = [
+    SELECT,
+    (Tool::Weight, Key::W, "Weight", "paint the selected step's weights with the brush"),
+];
 
 fn get_modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
+}
+
+/// `path` as seen from `directory`, with forward slashes, so saved files
+/// hold no absolute paths
+fn get_relative(path: &Path, directory: &Path) -> String {
+    let path: Vec<Component> = path.components().collect();
+    let directory: Vec<Component> = directory.components().collect();
+    let common = path.iter().zip(&directory).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return path.iter().collect::<PathBuf>().to_string_lossy().replace('\\', "/");
+    }
+    let parts: Vec<String> = std::iter::repeat_n("..".to_string(), directory.len() - common)
+        .chain(path[common..].iter().map(|part| part.as_os_str().to_string_lossy().to_string()))
+        .collect();
+    parts.join("/")
+}
+
+fn get_mark(dirty: bool) -> &'static str {
+    match dirty {
+        true => " *",
+        false => "",
+    }
 }
 
 /// A file the window shows, watched for changes
@@ -265,21 +95,50 @@ impl Watched {
 /// What waits for unsaved edits to be saved or discarded
 enum Pending {
     Close,
-    Open(PathBuf),
-    New,
-    Reload,
+    OpenRanges(PathBuf),
+    NewRanges,
+    ReloadRanges,
+    OpenEdit(PathBuf),
+    NewEdit,
+}
+
+impl Pending {
+    /// Whether it replaces the ranges, the steps, or both
+    fn get_concerns(&self) -> (bool, bool) {
+        match self {
+            Pending::OpenRanges(_) | Pending::NewRanges | Pending::ReloadRanges => (true, false),
+            Pending::NewEdit => (false, true),
+            Pending::Close | Pending::OpenEdit(_) => (true, true),
+        }
+    }
+}
+
+/// What undo restores
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    definitions: Vec<RangeDefinition>,
+    steps: Vec<Step>,
 }
 
 pub struct App {
     palette: Watched,
     ranges: Watched,
+    /// The file of color steps
+    edit: Watched,
+    /// Where the edited colors are exported
+    output: Option<PathBuf>,
+    palette_size: (usize, usize),
     model: Model,
     /// The definitions as last loaded or saved
-    saved: Vec<RangeDefinition>,
-    undo: Vec<Vec<RangeDefinition>>,
-    redo: Vec<Vec<RangeDefinition>>,
-    /// The definitions before the stroke being painted
-    stroke_start: Option<Vec<RangeDefinition>>,
+    saved_definitions: Vec<RangeDefinition>,
+    saved_steps: Vec<Step>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The state before an edit made while a button is held, which becomes
+    /// one step to undo when it is released
+    gesture: Option<Snapshot>,
+    /// Files were loaded this frame, which is no edit to undo
+    reset: bool,
     /// The name being typed for the selected range
     name_buffer: Option<(usize, String)>,
     /// Problems dpal finds in the definitions
@@ -289,6 +148,8 @@ pub struct App {
     file_problems: Vec<String>,
     /// The ranges file changed on disk while there were unsaved edits
     changed_on_disk: bool,
+    /// The outcome of the last export
+    exported: Option<Result<String, String>>,
     pending: Option<Pending>,
     closing: bool,
     /// The window title last set
@@ -298,44 +159,73 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(palette: Option<PathBuf>, ranges: Option<PathBuf>) -> Self {
+    pub fn new(palette: Option<PathBuf>, ranges: Option<PathBuf>, edit: Option<PathBuf>) -> Self {
         let mut app = App {
             palette: Watched::default(),
             ranges: Watched::default(),
-            model: Model {
-                swatches: vec![],
-                definitions: vec![],
-                owners: vec![],
-                selected: None,
-                compared: BTreeSet::new(),
-                tool: Tool::Select,
-                show_lightness: true,
-                show_indices: false,
-                dim_extensions: false,
-            },
-            saved: vec![],
+            edit: Watched::default(),
+            output: None,
+            palette_size: (0, 0),
+            model: Model::new(),
+            saved_definitions: vec![],
+            saved_steps: vec![],
             undo: vec![],
             redo: vec![],
-            stroke_start: None,
+            gesture: None,
+            reset: false,
             name_buffer: None,
             problems: vec![],
             file_problems: vec![],
             changed_on_disk: false,
+            exported: None,
             pending: None,
             closing: false,
             title: String::new(),
             hovered: None,
             last_poll: Instant::now(),
         };
-        app.palette.path = palette.map(|path| std::path::absolute(&path).unwrap_or(path));
-        app.ranges.path = ranges.map(|path| std::path::absolute(&path).unwrap_or(path));
+        let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+        app.palette.path = palette.map(absolute);
+        app.ranges.path = ranges.map(absolute);
         app.load_palette();
         app.load_ranges();
+        if let Some(edit) = edit {
+            app.open_edit(absolute(edit));
+        }
         app
     }
 
-    fn is_dirty(&self) -> bool {
-        self.model.definitions != self.saved
+    fn is_ranges_dirty(&self) -> bool {
+        self.model.definitions != self.saved_definitions
+    }
+
+    fn is_edit_dirty(&self) -> bool {
+        self.model.steps != self.saved_steps
+    }
+
+    fn get_snapshot(&self) -> Snapshot {
+        Snapshot {
+            definitions: self.model.definitions.clone(),
+            steps: self.model.steps.clone(),
+        }
+    }
+
+    fn clear_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.gesture = None;
+        self.reset = true;
+    }
+
+    /// After the definitions, steps or view change
+    fn update(&mut self) {
+        self.model.fix_selection();
+        self.model.update_colors();
+        let len = self.model.swatches.len();
+        self.problems = match len {
+            0 => vec![],
+            _ => get_problems(RangeSet::create_from_definitions(&self.model.definitions, len)),
+        };
     }
 
     fn load_palette(&mut self) {
@@ -345,22 +235,13 @@ impl App {
         self.palette.modified = get_modified(&path);
         match LoadedImage::load(&path) {
             Ok(image) => {
-                self.model.swatches = image
-                    .get_colors()
-                    .into_iter()
-                    .map(|color| {
-                        let [red, green, blue, alpha] = color.get_rgba8();
-                        Swatch {
-                            color: Color32::from_rgba_unmultiplied(red, green, blue, alpha),
-                            lightness: color.get_perceived_lightness(),
-                        }
-                    })
-                    .collect();
+                self.palette_size = (image.get_width(), image.get_height());
+                self.model.set_source(image.get_colors());
                 self.palette.problem = None;
             }
             Err(error) => self.palette.problem = Some(error.to_string()),
         }
-        self.check_ranges();
+        self.update();
         self.check_file();
     }
 
@@ -379,13 +260,11 @@ impl App {
                 self.ranges.problem = Some(error.to_string());
             }
         }
-        self.saved = self.model.definitions.clone();
-        self.undo.clear();
-        self.redo.clear();
+        self.saved_definitions = self.model.definitions.clone();
         self.name_buffer = None;
         self.changed_on_disk = false;
-        self.model.fix_selection();
-        self.check_ranges();
+        self.clear_history();
+        self.update();
         self.check_file();
     }
 
@@ -393,35 +272,39 @@ impl App {
     fn create_ranges(&mut self) {
         self.ranges = Watched::default();
         self.model.definitions = vec![];
-        self.saved = vec![];
-        self.undo.clear();
-        self.redo.clear();
+        self.saved_definitions = vec![];
         self.name_buffer = None;
         self.changed_on_disk = false;
         self.model.selected = None;
         self.model.compared.clear();
-        self.check_ranges();
+        self.clear_history();
+        self.update();
         self.file_problems.clear();
     }
 
-    /// Saves to the ranges file, asking for one when there is none; false
-    /// when nothing was saved
-    fn save(&mut self, choose: bool) -> bool {
+    /// Asks for a path to save to, starting beside `current`
+    fn choose_path(current: Option<&Path>, name: &str, extensions: &[&str]) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new().add_filter(name, extensions);
+        if let Some(path) = current {
+            if let Some(file_name) = path.file_name() {
+                dialog = dialog.set_file_name(file_name.to_string_lossy());
+            }
+            if let Some(directory) = path.parent() {
+                dialog = dialog.set_directory(directory);
+            }
+        }
+        dialog.save_file()
+    }
+
+    /// Saves the ranges, asking for a file when there is none; false when
+    /// nothing was saved
+    fn save_ranges(&mut self, choose: bool) -> bool {
         let path = match (&self.ranges.path, choose) {
             (Some(path), false) => path.clone(),
-            _ => {
-                let mut dialog = rfd::FileDialog::new().add_filter("ranges", &["ranges"]);
-                if let Some(path) = &self.ranges.path {
-                    dialog = dialog.set_file_name(self.ranges.get_name());
-                    if let Some(directory) = path.parent() {
-                        dialog = dialog.set_directory(directory);
-                    }
-                }
-                match dialog.save_file() {
-                    Some(path) => path,
-                    None => return false,
-                }
-            }
+            (current, _) => match App::choose_path(current.as_deref(), "ranges", &["ranges"]) {
+                Some(path) => path,
+                None => return false,
+            },
         };
         self.commit_name();
         match RangeDefinition::save_all(&self.model.definitions, &path) {
@@ -429,7 +312,7 @@ impl App {
                 self.ranges.modified = get_modified(&path);
                 self.ranges.path = Some(path);
                 self.ranges.problem = None;
-                self.saved = self.model.definitions.clone();
+                self.saved_definitions = self.model.definitions.clone();
                 self.changed_on_disk = false;
                 self.file_problems.clear();
                 true
@@ -441,26 +324,119 @@ impl App {
         }
     }
 
-    /// Updates the owners of each index and the problems dpal reports
-    fn check_ranges(&mut self) {
-        let len = self.model.swatches.len();
-        self.model.owners = vec![vec![]; len];
-        for (range, definition) in self.model.definitions.iter().enumerate() {
-            for index in definition.core.iter().filter(|index| **index < len) {
-                self.model.owners[*index].push(range);
+    fn open_edit(&mut self, path: PathBuf) {
+        let edit = match PaletteEdit::load(&path) {
+            Ok(edit) => edit,
+            Err(error) => {
+                self.edit.problem = Some(error);
+                return;
+            }
+        };
+        let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.palette.path = Some(directory.join(&edit.palette));
+        self.load_palette();
+        if let Some(ranges) = &edit.ranges {
+            self.ranges.path = Some(directory.join(ranges));
+            self.load_ranges();
+        }
+        self.output = edit.output.as_ref().map(|output| directory.join(output));
+        self.model.steps = edit.steps;
+        self.model.selected_step = (!self.model.steps.is_empty()).then_some(0);
+        self.saved_steps = self.model.steps.clone();
+        self.edit.modified = get_modified(&path);
+        self.edit.path = Some(path);
+        self.edit.problem = None;
+        self.exported = None;
+        self.model.mode = Mode::Colors;
+        self.clear_history();
+        self.update();
+    }
+
+    fn create_edit(&mut self) {
+        self.edit = Watched::default();
+        self.output = None;
+        self.model.steps.clear();
+        self.saved_steps.clear();
+        self.model.selected_step = None;
+        self.exported = None;
+        self.clear_history();
+        self.update();
+    }
+
+    /// Saves the steps with the files they apply to; false when nothing was
+    /// saved
+    fn save_edit(&mut self, choose: bool) -> bool {
+        let Some(palette) = self.palette.path.clone() else {
+            self.edit.problem = Some("open a palette before saving color steps".to_string());
+            return false;
+        };
+        let path = match (&self.edit.path, choose) {
+            (Some(path), false) => path.clone(),
+            (current, _) => match App::choose_path(current.as_deref(), "palette edit", &["ron"]) {
+                Some(path) => path,
+                None => return false,
+            },
+        };
+        let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let edit = PaletteEdit {
+            palette: get_relative(&palette, &directory),
+            ranges: self.ranges.path.as_deref().map(|ranges| get_relative(ranges, &directory)),
+            output: self.output.as_deref().map(|output| get_relative(output, &directory)),
+            steps: self.model.steps.clone(),
+        };
+        match edit.save(&path) {
+            Ok(()) => {
+                self.edit.modified = get_modified(&path);
+                self.edit.path = Some(path);
+                self.edit.problem = None;
+                self.saved_steps = self.model.steps.clone();
+                true
+            }
+            Err(error) => {
+                self.edit.problem = Some(format!("could not save: {error}"));
+                false
             }
         }
-        self.problems = match len {
-            0 => vec![],
-            _ => get_problems(RangeSet::create_from_definitions(&self.model.definitions, len)),
+    }
+
+    /// Writes the colors with every step applied
+    fn export(&mut self, choose: bool) {
+        let path = match (&self.output, choose) {
+            (Some(path), false) => path.clone(),
+            (current, _) => match App::choose_path(current.as_deref(), "image", &["png"]) {
+                Some(path) => path,
+                None => return,
+            },
         };
+        let absolute = |path: &Path| std::path::absolute(path).ok();
+        if self.palette.path.as_deref().is_some_and(|palette| absolute(palette) == absolute(&path)) {
+            self.exported = Some(Err("the output would replace the source palette; choose another file".to_string()));
+            return;
+        }
+        let (width, height) = self.palette_size;
+        self.output = Some(path.clone());
+        self.exported = Some(
+            save_colors(&self.model.get_result(), PaletteFormat::Png { width, height }, &path)
+                .map(|()| format!("exported to {}", path.display()))
+                .map_err(|error| error.to_string()),
+        );
+    }
+
+    /// Saves whatever is open with unsaved edits
+    fn save_all(&mut self) {
+        if self.is_ranges_dirty() {
+            self.save_ranges(false);
+        }
+        if self.is_edit_dirty() {
+            self.save_edit(false);
+        }
     }
 
     /// Problems of the file which reading it leniently hid
     fn check_file(&mut self) {
         let len = self.model.swatches.len();
         self.file_problems = match (&self.ranges.path, len) {
-            (Some(path), 1..) if self.ranges.problem.is_none() && !self.is_dirty() => {
+            (Some(path), 1..) if self.ranges.problem.is_none() && !self.is_ranges_dirty() => {
                 get_problems(RangeSet::load(path, len))
                     .into_iter()
                     .filter(|problem| !self.problems.contains(problem))
@@ -470,33 +446,20 @@ impl App {
         };
     }
 
-    /// Changes the definitions as one step that can be undone
-    fn edit(&mut self, change: impl FnOnce(&mut Model)) {
-        let before = self.model.definitions.clone();
-        change(&mut self.model);
-        self.record(before);
-    }
-
-    fn record(&mut self, before: Vec<RangeDefinition>) {
-        if before != self.model.definitions {
-            self.undo.push(before);
-            self.redo.clear();
-            self.model.fix_selection();
-            self.check_ranges();
-        }
-    }
-
     fn apply_history(&mut self, redo: bool) {
         self.commit_name();
+        let current = self.get_snapshot();
         let (from, to) = match redo {
             true => (&mut self.redo, &mut self.undo),
             false => (&mut self.undo, &mut self.redo),
         };
-        if let Some(definitions) = from.pop() {
-            to.push(std::mem::replace(&mut self.model.definitions, definitions));
+        if let Some(snapshot) = from.pop() {
+            to.push(current);
+            self.model.definitions = snapshot.definitions;
+            self.model.steps = snapshot.steps;
             self.name_buffer = None;
-            self.model.fix_selection();
-            self.check_ranges();
+            self.gesture = None;
+            self.update();
         }
     }
 
@@ -511,15 +474,16 @@ impl App {
         if name == old || name.is_empty() {
             return;
         }
-        self.edit(|model| {
-            model.definitions[range].name = name.clone();
-            // Ranges that darken into this one follow it
-            for definition in &mut model.definitions {
-                if definition.dark_name.as_deref() == Some(old.as_str()) {
-                    definition.dark_name = Some(name.clone());
-                }
+        self.model.definitions[range].name = name.clone();
+        // Ranges that darken into this one, and steps along it, follow it
+        for definition in &mut self.model.definitions {
+            if definition.dark_name.as_deref() == Some(old.as_str()) {
+                definition.dark_name = Some(name.clone());
             }
-        });
+        }
+        for step in &mut self.model.steps {
+            rename_along(&mut step.operation, &old, &name);
+        }
     }
 
     /// Reloads files changed by another program, keeping unsaved edits
@@ -538,7 +502,7 @@ impl App {
             self.load_palette();
         }
         if changed(&self.ranges) {
-            match self.is_dirty() {
+            match self.is_ranges_dirty() {
                 true => {
                     self.ranges.modified = self.ranges.path.as_deref().and_then(get_modified);
                     self.changed_on_disk = true;
@@ -550,7 +514,8 @@ impl App {
 
     /// Runs an action that would lose unsaved edits, asking first
     fn request(&mut self, pending: Pending) {
-        match self.is_dirty() {
+        let (ranges, steps) = pending.get_concerns();
+        match ranges && self.is_ranges_dirty() || steps && self.is_edit_dirty() {
             true => self.pending = Some(pending),
             false => self.run(pending),
         }
@@ -559,18 +524,27 @@ impl App {
     fn run(&mut self, pending: Pending) {
         match pending {
             Pending::Close => self.closing = true,
-            Pending::Open(path) => {
+            Pending::OpenRanges(path) => {
                 self.ranges.path = Some(path);
                 self.load_ranges();
             }
-            Pending::New => self.create_ranges(),
-            Pending::Reload => self.load_ranges(),
+            Pending::NewRanges => self.create_ranges(),
+            Pending::ReloadRanges => self.load_ranges(),
+            Pending::OpenEdit(path) => self.open_edit(path),
+            Pending::NewEdit => self.create_edit(),
+        }
+    }
+
+    fn get_tools(&self) -> &'static [ToolEntry] {
+        match self.model.mode {
+            Mode::Ranges => &RANGE_TOOLS,
+            Mode::Colors => &COLOR_TOOLS,
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|input| input.consume_shortcut(&SAVE)) {
-            self.save(false);
+            self.save_all();
         }
         // While typing, the text field undoes its own edits
         if !ctx.egui_wants_keyboard_input() {
@@ -579,15 +553,15 @@ impl App {
             } else if ctx.input_mut(|input| input.consume_shortcut(&UNDO)) {
                 self.apply_history(false);
             }
-            for (tool, key, _, _) in TOOLS {
-                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key)) {
-                    self.model.tool = tool;
+            for (tool, key, _, _) in self.get_tools() {
+                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, *key)) {
+                    self.model.tool = *tool;
                 }
             }
         }
     }
 
-    fn show_top(&mut self, ui: &mut egui::Ui) {
+    fn show_files(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if ui.button(format!("Palette: {}", self.palette.get_name())).clicked()
                 && let Some(path) = rfd::FileDialog::new()
@@ -597,28 +571,86 @@ impl App {
                 self.palette.path = Some(path);
                 self.load_palette();
             }
-            let dirty = match self.is_dirty() {
-                true => " *",
-                false => "",
-            };
-            if ui.button(format!("Ranges: {}{dirty}", self.ranges.get_name())).clicked()
+            ui.separator();
+            if ui
+                .button(format!("Ranges: {}{}", self.ranges.get_name(), get_mark(self.is_ranges_dirty())))
+                .on_hover_text("open range definitions")
+                .clicked()
                 && let Some(path) = rfd::FileDialog::new().add_filter("ranges", &["ranges"]).pick_file()
             {
-                self.request(Pending::Open(path));
+                self.request(Pending::OpenRanges(path));
             }
             if ui.button("New").on_hover_text("start range definitions from nothing").clicked() {
-                self.request(Pending::New);
+                self.request(Pending::NewRanges);
             }
             if ui
-                .add_enabled(self.is_dirty() || self.ranges.path.is_none(), egui::Button::new("Save"))
-                .on_hover_text("Ctrl+S")
+                .add_enabled(self.is_ranges_dirty() || self.ranges.path.is_none(), egui::Button::new("Save"))
                 .clicked()
             {
-                self.save(false);
+                self.save_ranges(false);
             }
             if ui.button("Save as…").clicked() {
-                self.save(true);
+                self.save_ranges(true);
             }
+            if self.model.mode == Mode::Colors {
+                ui.separator();
+                self.show_edit_files(ui);
+            }
+        });
+    }
+
+    fn show_edit_files(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button(format!("Steps: {}{}", self.edit.get_name(), get_mark(self.is_edit_dirty())))
+            .on_hover_text("open color steps, with the palette and ranges they apply to")
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new().add_filter("palette edit", &["ron"]).pick_file()
+        {
+            self.request(Pending::OpenEdit(path));
+        }
+        if ui.button("New").on_hover_text("start color steps from nothing").clicked() {
+            self.request(Pending::NewEdit);
+        }
+        if ui
+            .add_enabled(self.is_edit_dirty() || self.edit.path.is_none(), egui::Button::new("Save"))
+            .clicked()
+        {
+            self.save_edit(false);
+        }
+        if ui.button("Save as…").clicked() {
+            self.save_edit(true);
+        }
+        ui.separator();
+        let output = self
+            .output
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string());
+        let label = match &output {
+            Some(name) => format!("Export {name}"),
+            None => "Export…".to_string(),
+        };
+        if ui
+            .button(label)
+            .on_hover_text("write the colors with every step applied as a PNG")
+            .clicked()
+        {
+            self.export(false);
+        }
+        if output.is_some() && ui.button("Export as…").clicked() {
+            self.export(true);
+        }
+    }
+
+    fn show_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let mode = self.model.mode;
+            ui.selectable_value(&mut self.model.mode, Mode::Ranges, "Ranges");
+            ui.selectable_value(&mut self.model.mode, Mode::Colors, "Colors");
+            if self.model.mode != mode {
+                self.model.tool = Tool::Select;
+            }
+            ui.separator();
             if ui
                 .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
                 .on_hover_text("Ctrl+Z")
@@ -634,19 +666,42 @@ impl App {
                 self.apply_history(true);
             }
             ui.separator();
-            for (tool, key, name, description) in TOOLS {
-                ui.selectable_value(&mut self.model.tool, tool, name)
+            for (tool, key, name, description) in self.get_tools() {
+                ui.selectable_value(&mut self.model.tool, *tool, *name)
                     .on_hover_text(format!("{description} ({key:?}); right button erases"));
             }
             ui.separator();
+            if self.model.mode == Mode::Colors {
+                ui.label("Show");
+                ui.selectable_value(&mut self.model.view, View::Source, "Source");
+                ui.selectable_value(&mut self.model.view, View::Step, "To step")
+                    .on_hover_text("the colors after the selected step");
+                ui.selectable_value(&mut self.model.view, View::Result, "Result");
+                ui.separator();
+            }
             ui.checkbox(&mut self.model.show_lightness, "Lightness")
                 .on_hover_text("print each color's perceived lightness over it");
             ui.checkbox(&mut self.model.show_indices, "Indices");
             ui.checkbox(&mut self.model.dim_extensions, "Dim extensions")
                 .on_hover_text("fade the darker and lighter extensions of a range in its strip");
         });
-        for problem in [&self.palette.problem, &self.ranges.problem].into_iter().flatten() {
+    }
+
+    fn show_top(&mut self, ui: &mut egui::Ui) {
+        self.show_files(ui);
+        self.show_controls(ui);
+        let problems = [&self.palette.problem, &self.ranges.problem, &self.edit.problem];
+        for problem in problems.into_iter().flatten() {
             ui.colored_label(ERROR_COLOR, problem);
+        }
+        match &self.exported {
+            Some(Ok(message)) if self.model.mode == Mode::Colors => {
+                ui.weak(message);
+            }
+            Some(Err(problem)) if self.model.mode == Mode::Colors => {
+                ui.colored_label(ERROR_COLOR, problem);
+            }
+            _ => (),
         }
         if self.changed_on_disk {
             ui.horizontal(|ui| {
@@ -655,7 +710,7 @@ impl App {
                     format!("{} changed on disk; your unsaved edits are kept", self.ranges.get_name()),
                 );
                 if ui.button("Reload from disk").clicked() {
-                    self.request(Pending::Reload);
+                    self.request(Pending::ReloadRanges);
                 }
             });
         }
@@ -666,12 +721,14 @@ impl App {
             ui.weak("Open a palette image.");
             return;
         }
-        merge(interaction, crate::grid::show_grid(ui, &self.model));
+        interaction.merge(crate::grid::show_grid(ui, &self.model));
         ui.add_space(6f32);
         self.show_hovered(ui);
         ui.separator();
-        self.show_range(ui);
-        ui.separator();
+        if self.model.mode == Mode::Ranges {
+            self.show_range(ui);
+            ui.separator();
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             match (self.problems.is_empty(), self.model.definitions.is_empty()) {
                 (_, true) => {
@@ -704,7 +761,8 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), row * 3f32), egui::Sense::hover());
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-            match self.hovered {
+            let picked = self.model.picked_index.filter(|_| self.model.mode == Mode::Colors);
+            match self.hovered.or(picked) {
                 Some(index) => {
                     let (details, ranges) = self.model.describe(index);
                     ui.add(egui::Label::new(details).truncate());
@@ -729,41 +787,38 @@ impl App {
                     .unwrap_or_default();
                 let position = self.model.selected.map_or(count, |range| range + 1);
                 self.commit_name();
-                self.edit(|model| {
-                    model.definitions.insert(position, RangeDefinition { name, ..Default::default() });
-                    model.move_selection(|range| Some(range + usize::from(range >= position)));
-                    model.selected = Some(position);
-                });
-                self.model.tool = Tool::Core;
+                let model = &mut self.model;
+                model.definitions.insert(position, RangeDefinition { name, ..Default::default() });
+                model.move_selection(|range| Some(range + usize::from(range >= position)));
+                model.selected = Some(position);
+                model.tool = Tool::Core;
             }
             let Some(range) = self.model.selected else {
                 return;
             };
             if ui.button("Remove").clicked() {
                 self.commit_name();
-                self.edit(|model| {
-                    model.definitions.remove(range);
-                    model.move_selection(|other| match other.cmp(&range) {
-                        std::cmp::Ordering::Less => Some(other),
-                        std::cmp::Ordering::Equal => None,
-                        std::cmp::Ordering::Greater => Some(other - 1),
-                    });
-                    model.selected = Some(range.min(model.definitions.len().saturating_sub(1)));
-                    model.fix_selection();
+                let model = &mut self.model;
+                model.definitions.remove(range);
+                model.move_selection(|other| match other.cmp(&range) {
+                    std::cmp::Ordering::Less => Some(other),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(other - 1),
                 });
+                model.selected = Some(range.min(model.definitions.len().saturating_sub(1)));
+                model.fix_selection();
             }
-            for (label, target) in [("Up", range.checked_sub(1)), ("Down", Some(range + 1).filter(|target| *target < count))] {
+            let targets = [("Up", range.checked_sub(1)), ("Down", Some(range + 1).filter(|target| *target < count))];
+            for (label, target) in targets {
                 if ui.add_enabled(target.is_some(), egui::Button::new(label)).clicked()
                     && let Some(target) = target
                 {
                     self.commit_name();
-                    self.edit(|model| {
-                        model.definitions.swap(range, target);
-                        model.move_selection(|other| match other {
-                            _ if other == range => Some(target),
-                            _ if other == target => Some(range),
-                            _ => Some(other),
-                        });
+                    self.model.definitions.swap(range, target);
+                    self.model.move_selection(|other| match other {
+                        _ if other == range => Some(target),
+                        _ if other == target => Some(range),
+                        _ => Some(other),
                     });
                 }
             }
@@ -797,7 +852,7 @@ impl App {
                     }
                 });
             if chosen != current {
-                self.edit(|model| model.definitions[range].dark_name = chosen);
+                self.model.definitions[range].dark_name = chosen;
             }
             ui.end_row();
 
@@ -823,36 +878,61 @@ impl App {
             Some(Pick::Compare(_)) => (),
             None => (),
         }
-        // A stroke is one step to undo
-        if interaction.stroke && self.stroke_start.is_none() {
+        if let Some(index) = interaction.clicked {
+            self.model.picked_index = Some(index);
+        }
+        if interaction.stroke {
             self.commit_name();
-            self.stroke_start = Some(self.model.definitions.clone());
         }
-        if let Some(range) = self.model.selected.filter(|_| !interaction.painted.is_empty()) {
-            let tool = match interaction.erase {
-                true => Tool::Erase,
-                false => self.model.tool,
-            };
-            for index in interaction.painted {
-                self.model.apply_tool(tool, range, index);
+        for index in interaction.painted {
+            self.model.apply_tool(self.model.tool, interaction.erase, index);
+        }
+    }
+
+    /// Records the frame's edits for undo and brings the colors up to date
+    fn finish_frame(&mut self, start: Snapshot, shown: (Mode, View, Option<usize>), held: bool) {
+        let now = self.get_snapshot();
+        if self.reset {
+            self.reset = false;
+            self.gesture = None;
+        } else {
+            let base = self.gesture.take().unwrap_or_else(|| start.clone());
+            if now != base {
+                match held {
+                    true => self.gesture = Some(base),
+                    false => {
+                        self.undo.push(base);
+                        self.redo.clear();
+                    }
+                }
             }
-            self.check_ranges();
         }
-        if !interaction.stroke
-            && let Some(before) = self.stroke_start.take()
-        {
-            self.record(before);
+        if now != start || shown != self.get_shown() {
+            self.update();
         }
+    }
+
+    fn get_shown(&self) -> (Mode, View, Option<usize>) {
+        (self.model.mode, self.model.view, self.model.selected_step)
     }
 
     /// Asks what to do with unsaved edits before closing or replacing them
     fn show_pending(&mut self, ctx: &egui::Context) {
-        if self.pending.is_none() {
+        let Some(pending) = &self.pending else {
             return;
+        };
+        let (ranges, steps) = pending.get_concerns();
+        let (ranges, steps) = (ranges && self.is_ranges_dirty(), steps && self.is_edit_dirty());
+        let mut names = vec![];
+        if ranges {
+            names.push(self.ranges.get_name());
+        }
+        if steps {
+            names.push(self.edit.get_name());
         }
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
-            ui.label(format!("{} has unsaved edits.", self.ranges.get_name()));
+            ui.label(format!("Unsaved edits to {}.", names.join(" and ")));
             ui.horizontal(|ui| {
                 if ui.button("Save").clicked() {
                     choice = Some(true);
@@ -865,16 +945,34 @@ impl App {
                 }
             });
         });
-        let saved = match choice {
-            Some(true) => self.save(false),
+        let go = match choice {
+            Some(true) => (!ranges || self.save_ranges(false)) && (!steps || self.save_edit(false)),
             Some(false) => true,
             None => false,
         };
-        if saved && let Some(pending) = self.pending.take() {
+        if go && let Some(pending) = self.pending.take() {
             self.run(pending);
             if self.closing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+    }
+}
+
+/// Settings along the range `old` follow it to its new name
+fn rename_along(operation: &mut Operation, old: &str, new: &str) {
+    let settings: Vec<&mut Setting> = match operation {
+        Operation::Lightness { add } => vec![add],
+        Operation::Hue { rotate, .. } => vec![rotate],
+        Operation::Chroma { scale, .. } => vec![scale],
+        Operation::Tint { amount, .. } => vec![amount],
+        Operation::Replace { .. } => vec![],
+    };
+    for setting in settings {
+        if let Setting::Along { range, .. } = setting
+            && range == old
+        {
+            *range = new.to_string();
         }
     }
 }
@@ -887,34 +985,23 @@ fn get_problems(checked: Result<RangeSet, PaletteConstructionError>) -> Vec<Stri
     }
 }
 
-fn merge(into: &mut Interaction, from: Interaction) {
-    into.hovered = into.hovered.or(from.hovered);
-    if from.picked.is_some() {
-        into.picked = from.picked;
-    }
-    into.painted.extend(from.painted);
-    into.stroke |= from.stroke;
-    into.erase |= from.erase;
-}
-
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
-        if ctx.input(|input| input.viewport().close_requested()) && !self.closing && self.is_dirty() {
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.closing
+            && (self.is_ranges_dirty() || self.is_edit_dirty())
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Pending::Close);
         }
         if self.pending.is_none() {
             self.handle_shortcuts(ctx);
         }
-        let title = format!(
-            "dpal editor · {}{}",
-            self.ranges.get_name(),
-            match self.is_dirty() {
-                true => " *",
-                false => "",
-            }
-        );
+        let mut title = format!("dpal editor · {}{}", self.ranges.get_name(), get_mark(self.is_ranges_dirty()));
+        if self.edit.path.is_some() || !self.model.steps.is_empty() {
+            title += &format!(" · {}{}", self.edit.get_name(), get_mark(self.is_edit_dirty()));
+        }
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -923,12 +1010,20 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let start = self.get_snapshot();
+        let shown = self.get_shown();
         let mut interaction = Interaction::default();
         egui::Panel::top("top").show(ui, |ui| self.show_top(ui));
         egui::Panel::left("palette")
             .resizable(true)
             .default_size(560f32)
             .show(ui, |ui| self.show_side(ui, &mut interaction));
+        if self.model.mode == Mode::Colors {
+            egui::Panel::right("steps")
+                .resizable(true)
+                .default_size(380f32)
+                .show(ui, |ui| crate::steps::show_steps(ui, &mut self.model));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             if self.model.definitions.is_empty() || self.model.swatches.is_empty() {
                 return;
@@ -936,11 +1031,26 @@ impl eframe::App for App {
             egui::Panel::bottom("chart")
                 .resizable(true)
                 .default_size(340f32)
-                .show(ui, |ui| merge(&mut interaction, crate::chart::show_chart(ui, &self.model)));
-            merge(&mut interaction, crate::strips::show_strips(ui, &self.model));
+                .show(ui, |ui| interaction.merge(crate::chart::show_chart(ui, &self.model)));
+            interaction.merge(crate::strips::show_strips(ui, &self.model));
         });
         self.apply(interaction);
+        let held = ui.input(|input| input.pointer.any_down());
+        self.finish_frame(start, shown, held);
         let ctx = ui.ctx().clone();
         self.show_pending(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_paths_are_relative() {
+        let directory = Path::new("/projects/doom/edits");
+        assert_eq!(get_relative(Path::new("/projects/doom/edits/out.png"), directory), "out.png");
+        assert_eq!(get_relative(Path::new("/projects/doom/luts/doom.png"), directory), "../luts/doom.png");
+        assert_eq!(get_relative(Path::new("/projects/doom/edits/sub/a.ranges"), directory), "sub/a.ranges");
     }
 }

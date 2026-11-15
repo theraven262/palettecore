@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
-use crate::app::{Interaction, Model, Role};
+use crate::model::{Interaction, Mode, Model, Role, View};
 
 /// Steps smaller than this are hard to tell apart
 const SMALL_STEP: f32 = 2f32;
@@ -63,6 +63,28 @@ pub fn show_chart(ui: &mut egui::Ui, model: &Model) -> Interaction {
     let get_point = |position: usize, index: usize| {
         Pos2::new(plot.left() + (position as f32 + 0.5) * column, get_y(model.swatches[index].lightness))
     };
+
+    // The selected range's source lightness, faint under its edited colors
+    let edited = model.mode == Mode::Colors && model.view != View::Source;
+    if edited && members[0].iter().any(|index| (model.source_lightness[*index] - model.swatches[*index].lightness).abs() >= 0.05) {
+        let faint = weak.gamma_multiply(0.6);
+        let points: Vec<Pos2> = members[0]
+            .iter()
+            .enumerate()
+            .map(|(position, index)| Pos2::new(get_point(position, *index).x, get_y(model.source_lightness[*index])))
+            .collect();
+        painter.add(Shape::dashed_line(&points, Stroke::new(1f32, faint), 4f32, 3f32));
+        for point in &points {
+            painter.circle_stroke(*point, POINT_RADIUS * 0.6, Stroke::new(1f32, faint));
+        }
+        painter.text(
+            Pos2::new(plot.right(), plot.top()),
+            Align2::RIGHT_TOP,
+            "dashed: source lightness",
+            FontId::proportional(10f32),
+            weak,
+        );
+    }
 
     let pointer = response.hover_pos();
     let mut nearest: Option<(f32, usize)> = None;

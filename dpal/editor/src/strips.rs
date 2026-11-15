@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-use crate::app::{Interaction, Model, Pick, Role};
+use crate::model::{Interaction, Model, Pick, Role};
 
 const NAME_WIDTH: f32 = 150f32;
 const MAX_SWATCH: f32 = 28f32;

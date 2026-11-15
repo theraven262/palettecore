@@ -1,8 +1,11 @@
-//! Palette editor: dividing a palette into ranges by perceived lightness
+//! Palette editor: dividing a palette into ranges by perceived lightness,
+//! and changing its colors with a stack of steps
 
 mod app;
 mod chart;
 mod grid;
+mod model;
+mod steps;
 mod strips;
 
 use std::path::PathBuf;
@@ -18,11 +21,14 @@ struct Cli {
     /// Range definitions of the palette
     #[arg(long)]
     ranges: Option<PathBuf>,
+    /// Color steps, which name their own palette and ranges
+    #[arg(long)]
+    steps: Option<PathBuf>,
 }
 
 fn main() -> eframe::Result {
     let cli = Cli::parse();
-    let app = app::App::new(cli.palette, cli.ranges);
+    let app = app::App::new(cli.palette, cli.ranges, cli.steps);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("dpal editor")

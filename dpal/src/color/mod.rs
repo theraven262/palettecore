@@ -74,6 +74,11 @@ impl ConvertibleColor {
         }
     }
 
+    /// A color from 8-bit sRGB with alpha, as colors are saved
+    pub fn from_rgba8(rgba: [u8; 4]) -> Self {
+        ConvertibleColor::from(Rgba(rgba.map(|component| component as f32 / 255f32)))
+    }
+
     /// 8-bit sRGB with alpha, as the color is saved
     pub fn get_rgba8(&self) -> [u8; 4] {
         let Rgba(components) = Rgba::<f32>::from(*self);
