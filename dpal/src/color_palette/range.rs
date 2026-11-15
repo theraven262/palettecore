@@ -185,11 +185,87 @@ impl RangeDefinition {
         members.dedup();
         members
     }
+
+    /// Writes definitions as a `.ranges` file, which `load_all` and
+    /// `RangeSet::load` read back
+    pub fn save_all(definitions: &[RangeDefinition], path: &Path) -> std::io::Result<()> {
+        fs::write(path, RangeDefinition::create_source(definitions))
+    }
+
+    /// The text of a `.ranges` file: each range under a comment with its
+    /// name, consecutive indices merged into spans
+    pub fn create_source(definitions: &[RangeDefinition]) -> String {
+        let quote = |text: &str| ron::to_string(text).unwrap_or_else(|_| format!("{text:?}"));
+        let write_spans = |indices: &[usize]| {
+            let spans: Vec<String> = get_spans(indices)
+                .iter()
+                .map(|span| format!("        [{}, {}]", span[0], span[1]))
+                .collect();
+            format!("[\n{}\n    ]", spans.join(",\n"))
+        };
+        let ranges: Vec<String> = definitions
+            .iter()
+            .map(|definition| {
+                let mut fields = vec![format!("    name: {}", quote(&definition.name))];
+                if let Some(dark_name) = &definition.dark_name {
+                    fields.push(format!("    dark_name: Some({})", quote(dark_name)));
+                }
+                fields.push(format!("    colors: {}", write_spans(&definition.core)));
+                if !definition.darker.is_empty() {
+                    fields.push(format!("    darker: Some({})", write_spans(&definition.darker)));
+                }
+                if !definition.lighter.is_empty() {
+                    fields.push(format!("    lighter: Some({})", write_spans(&definition.lighter)));
+                }
+                // A line break in a name would end the comment early
+                let comment = definition.name.replace(['\n', '\r'], " ");
+                format!("//{comment}\n(\n{}\n)", fields.join(",\n"))
+            })
+            .collect();
+        format!("[\n{}]\n", ranges.join(",\n"))
+    }
+}
+
+/// Sorted indices as `[first, last]` spans of consecutive indices
+fn get_spans(indices: &[usize]) -> Vec<Vec<u32>> {
+    let mut sorted = indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut spans: Vec<Vec<u32>> = vec![];
+    for index in sorted {
+        match spans.last_mut() {
+            Some(span) if span[1] as usize + 1 == index => span[1] = index as u32,
+            _ => spans.push(vec![index as u32, index as u32]),
+        }
+    }
+    spans
+}
+
+impl From<&RangeDefinition> for StoredRange {
+    fn from(definition: &RangeDefinition) -> Self {
+        let get_optional = |indices: &[usize]| (!indices.is_empty()).then(|| get_spans(indices));
+        StoredRange {
+            name: definition.name.clone(),
+            colors: get_spans(&definition.core),
+            darker: get_optional(&definition.darker),
+            lighter: get_optional(&definition.lighter),
+            dark_name: definition.dark_name.clone(),
+        }
+    }
 }
 
 impl RangeSet {
     pub fn load(path: &Path, palette_len: usize) -> Result<Self, PaletteConstructionError> {
         RangeSet::create_from(&RangeSet::read_stored(path)?, palette_len)
+    }
+
+    /// Checks definitions held in memory, as `load` checks a file
+    pub fn create_from_definitions(
+        definitions: &[RangeDefinition],
+        palette_len: usize,
+    ) -> Result<Self, PaletteConstructionError> {
+        let stored: Vec<StoredRange> = definitions.iter().map(StoredRange::from).collect();
+        RangeSet::create_from(&stored, palette_len)
     }
 
     fn read_stored(path: &Path) -> Result<Vec<StoredRange>, PaletteConstructionError> {
@@ -424,6 +500,49 @@ mod tests {
         assert_eq!(definitions[0].get_members(), [0, 1, 2, 3, 4, 7, 8, 9]);
         assert_eq!(definitions[0].dark_name.as_deref(), Some("B"));
         assert!(definitions[1].core.is_empty());
+    }
+
+    #[test]
+    fn saved_definitions_read_back_unchanged() {
+        let definitions = vec![
+            RangeDefinition {
+                name: "A \"quoted\"".to_string(),
+                core: vec![0, 1, 2, 5, 7, 8],
+                darker: vec![9],
+                lighter: vec![],
+                dark_name: Some("B".to_string()),
+            },
+            RangeDefinition {
+                name: "B".to_string(),
+                core: vec![3, 4, 6, 9],
+                darker: vec![],
+                lighter: vec![0, 1],
+                dark_name: None,
+            },
+        ];
+        let source = RangeDefinition::create_source(&definitions);
+        assert!(source.contains("colors: [\n        [0, 2],\n        [5, 5],\n        [7, 8]\n    ]"));
+        let path = std::env::temp_dir().join(format!("dpal-saved-{}.ranges", std::process::id()));
+        RangeDefinition::save_all(&definitions, &path).unwrap();
+        let loaded = RangeDefinition::load_all(&path);
+        let checked = RangeSet::load(&path, 10);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.unwrap(), definitions);
+        assert!(checked.is_ok());
+        assert!(RangeSet::create_from_definitions(&definitions, 10).is_ok());
+    }
+
+    #[test]
+    fn shipped_definitions_survive_saving() {
+        for name in ["doom", "heretic", "hexen", "hexen2", "strife"] {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("definitions/{name}.ranges"));
+            let definitions = RangeDefinition::load_all(&source).unwrap();
+            let path = std::env::temp_dir().join(format!("dpal-{name}-{}.ranges", std::process::id()));
+            RangeDefinition::save_all(&definitions, &path).unwrap();
+            let read = RangeDefinition::load_all(&path);
+            fs::remove_file(&path).unwrap();
+            assert_eq!(read.unwrap(), definitions, "{name}");
+        }
     }
 
     #[test]
