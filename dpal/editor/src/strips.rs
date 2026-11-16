@@ -5,8 +5,10 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Str
 use crate::model::{Interaction, Model, Pick, Role};
 
 const NAME_WIDTH: f32 = 150f32;
-const MAX_SWATCH: f32 = 28f32;
-const MIN_SWATCH: f32 = 8f32;
+/// The same with numbers shown or not, so toggling them moves nothing
+const SWATCH: f32 = 32f32;
+/// Room after the swatches for the lightness span
+const SPAN_WIDTH: f32 = 60f32;
 
 pub fn show_strips(ui: &mut egui::Ui, model: &Model) -> Interaction {
     let mut interaction = Interaction::default();
@@ -16,14 +18,16 @@ pub fn show_strips(ui: &mut egui::Ui, model: &Model) -> Interaction {
         .max()
         .unwrap_or(1)
         .max(1);
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        let swatch = ((ui.available_width() - NAME_WIDTH - 60f32) / longest as f32).clamp(MIN_SWATCH, MAX_SWATCH);
+    // Long ranges scroll sideways rather than spill over the panels beside
+    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+        let swatch = SWATCH;
+        // Every row as wide as the longest, so selection spans them alike
+        let width = (NAME_WIDTH + longest as f32 * swatch + SPAN_WIDTH).max(ui.available_width());
         let background = ui.visuals().panel_fill;
         let selection = ui.visuals().selection;
         for (range, definition) in model.definitions.iter().enumerate() {
             let members = model.get_members_by_lightness(range);
-            let width = NAME_WIDTH + members.len() as f32 * swatch + 60f32;
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(ui.available_width()), swatch + 8f32), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, swatch + 8f32), Sense::click());
             let painter = ui.painter_at(rect);
             let selected = model.selected == Some(range);
             if selected {
@@ -48,6 +52,7 @@ pub fn show_strips(ui: &mut egui::Ui, model: &Model) -> Interaction {
                     Vec2::splat(swatch),
                 );
                 painter.rect_filled(cell, 0f32, model.get_shown_color(range, *index, background));
+                crate::grid::paint_numbers(&painter, model, *index, cell);
                 // Extensions are marked under the strip, so the gradient
                 // itself stays undisturbed
                 if matches!(model.get_role(range, *index), Some(Role::Darker | Role::Lighter)) {

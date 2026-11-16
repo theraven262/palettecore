@@ -6,6 +6,36 @@ use eframe::egui::{self, Align2, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, 
 use crate::app::{COLUMNS, ERROR_COLOR};
 use crate::model::{Interaction, Mode, Model, Pick, Role, Tool};
 
+/// A color's lightness and index over it, as the toggles ask; nothing on
+/// cells too small to read
+pub fn paint_numbers(painter: &egui::Painter, model: &Model, index: usize, cell: Rect) {
+    let size = cell.width().min(cell.height());
+    if size < 14f32 {
+        return;
+    }
+    let text_color = model.get_text_color(index);
+    // Centred whether or not the index is shown: the index ends a quarter
+    // of the way down, above the lightness, which starts a third of the way
+    if model.show_lightness {
+        painter.text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            format!("{:.0}", model.swatches[index].lightness),
+            FontId::proportional((size * 0.34).max(8f32)),
+            text_color,
+        );
+    }
+    if model.show_indices {
+        painter.text(
+            cell.left_top() + Vec2::splat(2f32),
+            Align2::LEFT_TOP,
+            index.to_string(),
+            FontId::proportional((size * 0.24).max(7f32)),
+            text_color,
+        );
+    }
+}
+
 pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
     let len = model.swatches.len();
     let rows = len.div_ceil(COLUMNS);
@@ -21,25 +51,7 @@ pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
     for index in 0..len {
         let cell_rect = get_cell(index);
         painter.rect_filled(cell_rect, 0f32, model.swatches[index].color);
-        let text_color = model.get_text_color(index);
-        if model.show_lightness {
-            painter.text(
-                cell_rect.center() + Vec2::new(0f32, cell * 0.12),
-                Align2::CENTER_CENTER,
-                format!("{:.0}", model.swatches[index].lightness),
-                FontId::proportional((cell * 0.34).max(8f32)),
-                text_color,
-            );
-        }
-        if model.show_indices {
-            painter.text(
-                cell_rect.left_top() + Vec2::splat(2f32),
-                Align2::LEFT_TOP,
-                index.to_string(),
-                FontId::proportional((cell * 0.24).max(7f32)),
-                text_color,
-            );
-        }
+        paint_numbers(&painter, model, index, cell_rect);
         // The selected step's weight, as a bar along the bottom
         if let Some(weight) = model.get_shown_weight(index).filter(|weight| *weight > 0f32) {
             let height = (cell * 0.14).max(3f32);
