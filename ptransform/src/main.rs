@@ -7,7 +7,7 @@ use std::{
 use clap::Parser;
 use dpal::{
     LoadedImage,
-    color_palette::{Palette, PaletteError, PaletteMapping},
+    color_palette::{Palette, PaletteError, PaletteMapping, StoredMapping},
 };
 #[derive(Parser, Debug)]
 #[command(version, about = "Palette Transformer")]
@@ -20,9 +20,6 @@ struct Args {
     palette_path: String,
     #[arg(short)]
     definition_path: String,
-    /// Scales the source palette's perceived lightness by 1 + this before mapping
-    #[arg(short = 'c', long, default_value = "0.175")]
-    brighten: f32,
     #[arg(long)]
     target_path: String,
     #[arg(long)]
@@ -58,13 +55,14 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         &PathBuf::from(args.definition_path),
     )?;
     let mapping = PaletteMapping::load_between(
-        &PathBuf::from(args.mapping_path),
+        Path::new(&args.mapping_path),
         image_palette.get_range_set(),
         target_palette.get_range_set(),
     )?;
+    let transforms = StoredMapping::load(Path::new(&args.mapping_path))?.transforms;
     let source_palette = image_palette
         .clone()
-        .brighten(args.brighten)
+        .apply_source_transforms(&transforms)
         .transform_into(&mapping, &target_palette)?;
 
     source_palette.save_self(&PathBuf::from(args.target_path))?;
