@@ -2,20 +2,20 @@
 //! on disk, and the history of edits
 
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use dpal::LoadedImage;
 use dpal::color_palette::{PaletteConstructionError, PaletteError, RangeDefinition, RangeSet};
-use dpal::palette_edit::{Operation, PaletteEdit, PaletteFormat, Setting, Step, read_preview_image, save_colors};
+use dpal::palette_edit::{Operation, PaletteEdit, PaletteFormat, Setting, Step, save_colors};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
 
+use dpal_widgets::{History, Watched, get_modified, show_fixed_rows};
+
 use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
-use crate::preview::Preview;
+use crate::preview::{Preview, read_image};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
-/// Columns of the palette grid
-pub const COLUMNS: usize = 16;
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
@@ -48,10 +48,6 @@ const COLOR_TOOLS: [ToolEntry; 2] = [
     (Tool::Weight, Key::W, "Weight", "paint the selected step's weights with the brush"),
 ];
 
-fn get_modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
-}
-
 /// `path` as seen from `directory`, with forward slashes, so saved files
 /// hold no absolute paths
 fn get_relative(path: &Path, directory: &Path) -> String {
@@ -71,25 +67,6 @@ fn get_mark(dirty: bool) -> &'static str {
     match dirty {
         true => " *",
         false => "",
-    }
-}
-
-/// A file the window shows, watched for changes
-#[derive(Default)]
-struct Watched {
-    path: Option<PathBuf>,
-    modified: Option<SystemTime>,
-    /// Why the file could not be read or written
-    problem: Option<String>,
-}
-
-impl Watched {
-    fn get_name(&self) -> String {
-        self.path
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "none".to_string())
     }
 }
 
@@ -129,7 +106,6 @@ pub struct App {
     /// Where the edited colors are exported
     output: Option<PathBuf>,
     /// The texture or screenshot previewed
-    preview_file: Watched,
     preview: Preview,
     show_preview: bool,
     /// The hovered color was pointed at in the preview
@@ -139,13 +115,7 @@ pub struct App {
     /// The definitions as last loaded or saved
     saved_definitions: Vec<RangeDefinition>,
     saved_steps: Vec<Step>,
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
-    /// The state before an edit made while a button is held, which becomes
-    /// one step to undo when it is released
-    gesture: Option<Snapshot>,
-    /// Files were loaded this frame, which is no edit to undo
-    reset: bool,
+    history: History<Snapshot>,
     /// The name being typed for the selected range
     name_buffer: Option<(usize, String)>,
     /// Problems dpal finds in the definitions
@@ -170,25 +140,21 @@ impl App {
         palette: Option<PathBuf>,
         ranges: Option<PathBuf>,
         edit: Option<PathBuf>,
-        preview: Option<PathBuf>,
+        previews: Vec<PathBuf>,
     ) -> Self {
         let mut app = App {
             palette: Watched::default(),
             ranges: Watched::default(),
             edit: Watched::default(),
             output: None,
-            preview_file: Watched::default(),
             preview: Preview::new(),
-            show_preview: preview.is_some(),
+            show_preview: !previews.is_empty(),
             hovered_in_preview: false,
             palette_size: (0, 0),
             model: Model::new(),
             saved_definitions: vec![],
             saved_steps: vec![],
-            undo: vec![],
-            redo: vec![],
-            gesture: None,
-            reset: false,
+            history: History::default(),
             name_buffer: None,
             problems: vec![],
             file_problems: vec![],
@@ -203,8 +169,9 @@ impl App {
         let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
         app.palette.path = palette.map(absolute);
         app.ranges.path = ranges.map(absolute);
-        app.preview_file.path = preview.map(absolute);
         app.load_palette();
+        let read = |path: &std::path::Path| read_image(path, &app.model.source);
+        app.preview.files.add(previews.into_iter().map(absolute).collect(), &read);
         app.load_ranges();
         if let Some(edit) = edit {
             app.open_edit(absolute(edit));
@@ -228,10 +195,7 @@ impl App {
     }
 
     fn clear_history(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
-        self.gesture = None;
-        self.reset = true;
+        self.history.clear();
     }
 
     /// After the definitions, steps or view change
@@ -265,20 +229,8 @@ impl App {
     }
 
     fn load_preview(&mut self) {
-        let Some(path) = self.preview_file.path.clone() else {
-            return;
-        };
-        self.preview_file.modified = get_modified(&path);
-        match read_preview_image(&path, &self.model.source) {
-            Ok(image) => {
-                self.preview.set_image(Some(image));
-                self.preview_file.problem = None;
-            }
-            Err(error) => {
-                self.preview.set_image(None);
-                self.preview_file.problem = Some(error.to_string());
-            }
-        }
+        let source = &self.model.source;
+        self.preview.files.reload(&|path: &std::path::Path| read_image(path, source));
     }
 
     fn load_ranges(&mut self) {
@@ -485,16 +437,14 @@ impl App {
     fn apply_history(&mut self, redo: bool) {
         self.commit_name();
         let current = self.get_snapshot();
-        let (from, to) = match redo {
-            true => (&mut self.redo, &mut self.undo),
-            false => (&mut self.undo, &mut self.redo),
+        let snapshot = match redo {
+            true => self.history.apply_redo(current),
+            false => self.history.apply_undo(current),
         };
-        if let Some(snapshot) = from.pop() {
-            to.push(current);
+        if let Some(snapshot) = snapshot {
             self.model.definitions = snapshot.definitions;
             self.model.steps = snapshot.steps;
             self.name_buffer = None;
-            self.gesture = None;
             self.update();
         }
     }
@@ -528,21 +478,17 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
-        let changed = |watched: &Watched| {
-            watched
-                .path
-                .as_deref()
-                .is_some_and(|path| get_modified(path) != watched.modified)
-        };
+        let changed = |watched: &Watched| watched.has_changed();
         if changed(&self.palette) {
             self.load_palette();
-        } else if changed(&self.preview_file) {
-            self.load_preview();
+        } else {
+            let source = &self.model.source;
+            self.preview.files.poll(&|path: &std::path::Path| read_image(path, source));
         }
         if changed(&self.ranges) {
             match self.is_ranges_dirty() {
                 true => {
-                    self.ranges.modified = self.ranges.path.as_deref().and_then(get_modified);
+                    self.ranges.update_modified();
                     self.changed_on_disk = true;
                 }
                 false => self.load_ranges(),
@@ -690,14 +636,14 @@ impl App {
             }
             ui.separator();
             if ui
-                .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
                 .on_hover_text("Ctrl+Z")
                 .clicked()
             {
                 self.apply_history(false);
             }
             if ui
-                .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
                 .on_hover_text("Ctrl+Shift+Z")
                 .clicked()
             {
@@ -795,22 +741,6 @@ impl App {
     }
 
     fn show_preview_pane(&mut self, ui: &mut egui::Ui, interaction: &mut Interaction) {
-        ui.horizontal(|ui| {
-            if ui
-                .button(format!("Image: {}", self.preview_file.get_name()))
-                .on_hover_text("open a texture or screenshot; it reloads when it changes")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("image", &["png", "bmp", "gif", "tga", "jpg", "jpeg"])
-                    .pick_file()
-            {
-                self.preview_file.path = Some(path);
-                self.load_preview();
-            }
-        });
-        if let Some(problem) = &self.preview_file.problem {
-            ui.colored_label(ERROR_COLOR, problem);
-        }
         let elsewhere = self.hovered.filter(|_| !self.hovered_in_preview);
         let shown = crate::preview::show_preview(ui, &mut self.preview, &self.model, elsewhere);
         self.hovered_in_preview = shown.hovered.is_some();
@@ -820,23 +750,17 @@ impl App {
     /// The hovered color, in a box of fixed height so that what follows
     /// stays in place however many ranges the color is in
     fn show_hovered(&self, ui: &mut egui::Ui) {
-        let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), row * 4f32), egui::Sense::hover());
-        // A child that takes no room of its own: only the box above does,
-        // and whatever does not fit in it is clipped
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        child.set_clip_rect(rect.intersect(ui.clip_rect()));
         let picked = self.model.picked_index.filter(|_| self.model.mode == Mode::Colors);
-        match self.hovered.or(picked) {
+        show_fixed_rows(ui, 4, |ui| match self.hovered.or(picked) {
             Some(index) => {
                 let (details, ranges) = self.model.describe(index);
-                child.add(egui::Label::new(details).truncate());
-                child.add(egui::Label::new(ranges).wrap());
+                ui.add(egui::Label::new(details).truncate());
+                ui.add(egui::Label::new(ranges).wrap());
             }
             None => {
-                child.weak("point at a color to inspect it");
+                ui.weak("point at a color to inspect it");
             }
-        }
+        });
     }
 
     /// The selected range's name, dark range and place among the ranges
@@ -956,21 +880,7 @@ impl App {
     /// Records the frame's edits for undo and brings the colors up to date
     fn finish_frame(&mut self, start: Snapshot, shown: (Mode, View, Option<usize>), held: bool) {
         let now = self.get_snapshot();
-        if self.reset {
-            self.reset = false;
-            self.gesture = None;
-        } else {
-            let base = self.gesture.take().unwrap_or_else(|| start.clone());
-            if now != base {
-                match held {
-                    true => self.gesture = Some(base),
-                    false => {
-                        self.undo.push(base);
-                        self.redo.clear();
-                    }
-                }
-            }
-        }
+        self.history.record(&start, &now, held);
         if now != start || shown != self.get_shown() {
             self.update();
         }

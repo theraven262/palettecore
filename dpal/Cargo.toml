@@ -15,4 +15,4 @@ serde = { version = "1.0.228", features = ["serde_derive"] }
 plot = ["dep:plotters"]
 
 [workspace]
-members = ["editor"]
+members = ["editor", "widgets"]

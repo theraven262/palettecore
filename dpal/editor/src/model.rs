@@ -5,25 +5,8 @@ use std::collections::BTreeSet;
 use dpal::color::ConvertibleColor;
 use dpal::color_palette::RangeDefinition;
 use dpal::palette_edit::{Step, apply_steps};
+use dpal_widgets::{Numbers, Swatch};
 use eframe::egui::Color32;
-
-/// One palette color as shown
-pub struct Swatch {
-    pub color: Color32,
-    /// Perceived lightness of the color as saved, rounded to 8 bits
-    pub lightness: f32,
-}
-
-impl Swatch {
-    fn new(color: &ConvertibleColor) -> Self {
-        let rgba = color.get_rgba8();
-        let [red, green, blue, alpha] = rgba;
-        Swatch {
-            color: Color32::from_rgba_unmultiplied(red, green, blue, alpha),
-            lightness: ConvertibleColor::from_rgba8(rgba).get_perceived_lightness(),
-        }
-    }
-}
 
 /// How an index belongs to a range
 #[derive(Clone, Copy, PartialEq)]
@@ -149,7 +132,7 @@ impl Model {
     }
 
     pub fn set_source(&mut self, source: Vec<ConvertibleColor>) {
-        self.source_lightness = source.iter().map(|color| Swatch::new(color).lightness).collect();
+        self.source_lightness = source.iter().map(|color| Swatch::create_rounded(color).lightness).collect();
         self.source = source;
         self.update_colors();
     }
@@ -165,7 +148,7 @@ impl Model {
             }
             _ => result,
         };
-        self.swatches = shown.iter().map(Swatch::new).collect();
+        self.swatches = shown.iter().map(Swatch::create_rounded).collect();
         self.check_ranges();
     }
 
@@ -234,11 +217,11 @@ impl Model {
         }
     }
 
-    /// Text over a color: dark on light colors, light on dark ones, faded
-    pub fn get_text_color(&self, index: usize) -> Color32 {
-        match self.swatches[index].lightness > 60f32 {
-            true => Color32::from_black_alpha(150),
-            false => Color32::from_white_alpha(150),
+    /// The numbers the toggles ask for over colors
+    pub fn get_numbers(&self) -> Numbers {
+        Numbers {
+            lightness: self.show_lightness,
+            indices: self.show_indices,
         }
     }
 

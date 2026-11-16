@@ -25,9 +25,10 @@ struct Cli {
     /// Color steps, which name their own palette and ranges
     #[arg(long)]
     steps: Option<PathBuf>,
-    /// A texture or screenshot to see the colors on
+    /// Textures or screenshots to see the colors on, or folders of them;
+    /// may be given more than once
     #[arg(long)]
-    preview: Option<PathBuf>,
+    preview: Vec<PathBuf>,
 }
 
 fn main() -> eframe::Result {

@@ -1083,7 +1083,17 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "dpal",
+ "dpal-widgets",
  "eframe",
+ "rfd",
+]
+
+[[package]]
+name = "dpal-widgets"
+version = "0.1.0"
+dependencies = [
+ "dpal",
+ "egui",
  "rfd",
 ]
 

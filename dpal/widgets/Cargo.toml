@@ -1,0 +1,9 @@
+[package]
+name = "dpal-widgets"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dpal = { version = "0.1.0", path = ".." }
+egui = "=0.37.0"
+rfd = "=0.17.2"

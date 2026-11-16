@@ -1,57 +1,23 @@
 //! The palette as a grid of 16 columns, marking the selected range and
 //! indices with problems
 
-use eframe::egui::{self, Align2, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-use crate::app::{COLUMNS, ERROR_COLOR};
+use dpal_widgets::show_palette_grid;
+
+use crate::app::ERROR_COLOR;
 use crate::model::{Interaction, Mode, Model, Pick, Role, Tool};
-
-/// A color's lightness and index over it, as the toggles ask; nothing on
-/// cells too small to read
-pub fn paint_numbers(painter: &egui::Painter, model: &Model, index: usize, cell: Rect) {
-    let size = cell.width().min(cell.height());
-    if size < 14f32 {
-        return;
-    }
-    let text_color = model.get_text_color(index);
-    // Centred whether or not the index is shown: the index ends a quarter
-    // of the way down, above the lightness, which starts a third of the way
-    if model.show_lightness {
-        painter.text(
-            cell.center(),
-            Align2::CENTER_CENTER,
-            format!("{:.0}", model.swatches[index].lightness),
-            FontId::proportional((size * 0.34).max(8f32)),
-            text_color,
-        );
-    }
-    if model.show_indices {
-        painter.text(
-            cell.left_top() + Vec2::splat(2f32),
-            Align2::LEFT_TOP,
-            index.to_string(),
-            FontId::proportional((size * 0.24).max(7f32)),
-            text_color,
-        );
-    }
-}
 
 pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
     let len = model.swatches.len();
-    let rows = len.div_ceil(COLUMNS);
-    let cell = (ui.available_width() / COLUMNS as f32).floor().clamp(16f32, 48f32);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(COLUMNS as f32, rows as f32) * cell, Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-    let get_cell = |index: usize| {
-        let (column, row) = ((index % COLUMNS) as f32, (index / COLUMNS) as f32);
-        Rect::from_min_size(rect.min + Vec2::new(column, row) * cell, Vec2::splat(cell))
-    };
+    let grid = show_palette_grid(ui, &model.swatches, model.get_numbers(), Sense::click_and_drag(), 48f32);
+    let (cell, response) = (grid.cell, &grid.response);
+    let painter = ui.painter_at(grid.rect);
+    let get_cell = |index: usize| grid.get_cell(index);
     let selection = ui.visuals().selection.stroke.color;
 
     for index in 0..len {
         let cell_rect = get_cell(index);
-        painter.rect_filled(cell_rect, 0f32, model.swatches[index].color);
-        paint_numbers(&painter, model, index, cell_rect);
         // The selected step's weight, as a bar along the bottom
         if let Some(weight) = model.get_shown_weight(index).filter(|weight| *weight > 0f32) {
             let height = (cell * 0.14).max(3f32);
@@ -97,11 +63,7 @@ pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
     }
 
     let mut interaction = Interaction::default();
-    let get_index = |position: Pos2| {
-        let offset = (position - rect.min) / cell;
-        let index = offset.y.floor() as usize * COLUMNS + offset.x.floor() as usize;
-        (rect.contains(position) && index < len).then_some(index)
-    };
+    let get_index = |position: Pos2| grid.get_index(position);
     let hovered = response.hover_pos().and_then(get_index);
     if let Some(index) = hovered {
         painter.rect_stroke(get_cell(index), 0f32, Stroke::new(1f32, egui::Color32::WHITE), StrokeKind::Inside);
@@ -124,7 +86,7 @@ pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
                 });
             }
         }
-        _ => paint(ui, &response, get_index, cell, &mut interaction),
+        _ => paint(ui, response, get_index, cell, &mut interaction),
     }
     interaction
 }

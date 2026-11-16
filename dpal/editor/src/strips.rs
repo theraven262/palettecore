@@ -52,7 +52,7 @@ pub fn show_strips(ui: &mut egui::Ui, model: &Model) -> Interaction {
                     Vec2::splat(swatch),
                 );
                 painter.rect_filled(cell, 0f32, model.get_shown_color(range, *index, background));
-                crate::grid::paint_numbers(&painter, model, *index, cell);
+                dpal_widgets::paint_numbers(&painter, cell, *index, &model.swatches[*index], model.get_numbers());
                 // Extensions are marked under the strip, so the gradient
                 // itself stays undisturbed
                 if matches!(model.get_role(range, *index), Some(Role::Darker | Role::Lighter)) {
