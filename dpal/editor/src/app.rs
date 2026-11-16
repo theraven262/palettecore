@@ -821,21 +821,22 @@ impl App {
     /// stays in place however many ranges the color is in
     fn show_hovered(&self, ui: &mut egui::Ui) {
         let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), row * 3f32), egui::Sense::hover());
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-            let picked = self.model.picked_index.filter(|_| self.model.mode == Mode::Colors);
-            match self.hovered.or(picked) {
-                Some(index) => {
-                    let (details, ranges) = self.model.describe(index);
-                    ui.add(egui::Label::new(details).truncate());
-                    ui.add(egui::Label::new(ranges).wrap());
-                }
-                None => {
-                    ui.weak("point at a color to inspect it");
-                }
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), row * 4f32), egui::Sense::hover());
+        // A child that takes no room of its own: only the box above does,
+        // and whatever does not fit in it is clipped
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let picked = self.model.picked_index.filter(|_| self.model.mode == Mode::Colors);
+        match self.hovered.or(picked) {
+            Some(index) => {
+                let (details, ranges) = self.model.describe(index);
+                child.add(egui::Label::new(details).truncate());
+                child.add(egui::Label::new(ranges).wrap());
             }
-        });
+            None => {
+                child.weak("point at a color to inspect it");
+            }
+        }
     }
 
     /// The selected range's name, dark range and place among the ranges
