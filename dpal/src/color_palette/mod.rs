@@ -18,14 +18,14 @@ pub use crate::error::{
 pub use crate::geometry::Axis;
 pub use crate::indexed_image::{IndexedImage, Pixel};
 pub use crate::placement::Placement;
-pub use mapping::PaletteMapping;
+pub use mapping::{PaletteMapping, StoredMapping};
 pub use mask::{Mask, MaskType};
 pub use range::{
     PaletteIndex, PaletteRange, PaletteRangeName, RangeDefinition, RangeField, RangeId,
     RangeSelector, RangeSet, StoredRange,
 };
 pub use save::ImageFormat;
-pub use transform::{Amounts, LightnessOp, Transform};
+pub use transform::{Amounts, LightnessOp, SourceTransform, Transform};
 
 #[derive(Debug, Clone)]
 pub struct Palette {
@@ -94,6 +94,23 @@ impl Palette {
 
     pub fn len(&self) -> usize {
         self.colors.len()
+    }
+
+    /// The color at `index`; panics outside the palette
+    pub fn get_color(&self, index: PaletteIndex) -> ConvertibleColor {
+        ConvertibleColor::from(self.colors[index.get_position()])
+    }
+
+    /// Perceived lightness of the color at `index`; panics outside the
+    /// palette
+    pub fn get_lightness(&self, index: PaletteIndex) -> f32 {
+        self.lightness[index.get_position()]
+    }
+
+    /// Lightness and index of the range's members, darkest first, as
+    /// `quantise_in_range` chooses among them
+    pub fn get_members_by_lightness(&self, range: RangeId) -> &[(f32, PaletteIndex)] {
+        &self.members_by_lightness[range.get_position()]
     }
 
     pub fn get_range_set(&self) -> &RangeSet {

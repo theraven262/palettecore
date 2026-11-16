@@ -1,4 +1,6 @@
-use super::{Palette, RangeField, RangeId, RangeSelector};
+use serde::{Deserialize, Serialize};
+
+use super::{Palette, PaletteIndex, RangeField, RangeId, RangeSelector};
 use crate::color::{ConvertibleColor, PaletteColor};
 use crate::error::PaletteError;
 use crate::indexed_image::{IndexedImage, Pixel};
@@ -39,6 +41,22 @@ impl LightnessOp {
             }
         }
     }
+}
+
+/// A change to the perceived lightness L of every color of a palette, as
+/// a mapping applies to its source palette before mapping it
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum SourceTransform {
+    /// L · factor
+    Multiply { factor: f32 },
+    /// P + (L − P) · (1 + amount): spreads lightness away from the pivot
+    /// P, or pulls it in for a negative amount. Without a pivot, P is the
+    /// middle of the lightness span of the color's range
+    Contrast {
+        amount: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pivot: Option<f32>,
+    },
 }
 
 /// Amount of a lightness operation, constant or per pixel
@@ -178,6 +196,39 @@ impl Palette {
             .map(|color| {
                 let mut actual_color = ConvertibleColor::from(*color);
                 actual_color.lighten_fixed(amount);
+                PaletteColor::from(actual_color)
+            })
+            .collect();
+        self.replace_colors(colors)
+    }
+
+    /// Changes the perceived lightness of every palette color by each
+    /// transform in order. Colors keep their hue and lose chroma where the
+    /// lightness asked for is out of gamut
+    pub fn apply_source_transforms(self, transforms: &[SourceTransform]) -> Self {
+        transforms
+            .iter()
+            .fold(self, |palette, transform| palette.apply_source_transform(*transform))
+    }
+
+    fn apply_source_transform(self, transform: SourceTransform) -> Self {
+        let colors = self
+            .colors
+            .iter()
+            .enumerate()
+            .map(|(position, color)| {
+                let mut actual_color = ConvertibleColor::from(*color);
+                let lightness = actual_color.get_perceived_lightness();
+                let target = match transform {
+                    SourceTransform::Multiply { factor } => lightness * factor,
+                    SourceTransform::Contrast { amount, pivot } => {
+                        let pivot = pivot.unwrap_or_else(|| {
+                            self.get_range_middle(self.ranges.get_core_range(PaletteIndex::from(position)))
+                        });
+                        pivot + (lightness - pivot) * (1f32 + amount)
+                    }
+                };
+                actual_color.set_perceived_lightness(target);
                 PaletteColor::from(actual_color)
             })
             .collect();
