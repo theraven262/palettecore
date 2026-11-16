@@ -10,8 +10,8 @@ use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, Sense, Strok
 use serde::{Deserialize, Serialize};
 
 use crate::Cli;
-use crate::graph::WARNING_COLOR;
-use crate::model::{Edit, Focus, Model, Side};
+use crate::graph::{GraphAction, OVERRIDE_COLOR, WARNING_COLOR};
+use crate::model::{Focus, Model, Side};
 use crate::preview::Preview;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -66,10 +66,12 @@ pub struct App {
     target_problem: Option<String>,
     model: Model,
     /// The mapping as in its file
-    saved: Edit,
-    history: History<Edit>,
+    saved: StoredMapping,
+    history: History<StoredMapping>,
     focus: Option<Focus>,
     focus_in_preview: bool,
+    /// The source color picked in the graph to override
+    armed: Option<usize>,
     grid_view: GridView,
     preview: Preview,
     /// The mapping changed on disk while there were unsaved edits
@@ -126,10 +128,11 @@ impl App {
             source_problem: None,
             target_problem: None,
             model: Model::new(),
-            saved: Edit::default(),
+            saved: StoredMapping::default(),
             history: History::default(),
             focus: None,
             focus_in_preview: false,
+            armed: None,
             grid_view: GridView::Result,
             preview: Preview::new(),
             changed_on_disk: false,
@@ -209,10 +212,7 @@ impl App {
         self.changed_on_disk = false;
         match StoredMapping::load(&path).map_err(|error| error.to_string()) {
             Ok(stored) => {
-                self.model.edit = Edit {
-                    transforms: stored.transforms,
-                    pairs: stored.pairs,
-                };
+                self.model.edit = stored;
                 self.saved = self.model.edit.clone();
                 self.mapping.problem = None;
             }
@@ -224,8 +224,8 @@ impl App {
 
     fn create_mapping(&mut self) {
         self.mapping = Watched::default();
-        self.model.edit = Edit::default();
-        self.saved = Edit::default();
+        self.model.edit = StoredMapping::default();
+        self.saved = StoredMapping::default();
         self.changed_on_disk = false;
         self.history.clear();
         self.model.update();
@@ -247,11 +247,7 @@ impl App {
         let Some(path) = path else {
             return false;
         };
-        let stored = StoredMapping {
-            transforms: self.model.edit.transforms.clone(),
-            pairs: self.model.edit.pairs.clone(),
-        };
-        match stored.save(&path) {
+        match self.model.edit.save(&path) {
             Ok(()) => {
                 self.mapping.path = Some(path);
                 self.mapping.update_modified();
@@ -335,6 +331,9 @@ impl App {
             self.save_mapping(false);
         }
         if !ctx.egui_wants_keyboard_input() {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.armed = None;
+            }
             if ctx.input_mut(|input| input.consume_shortcut(&REDO) || input.consume_shortcut(&REDO_Y)) {
                 self.apply_history(true);
             } else if ctx.input_mut(|input| input.consume_shortcut(&UNDO)) {
@@ -482,6 +481,19 @@ impl App {
             let points = vec![cell.right_top(), cell.right_top() + Vec2::new(0f32, size), cell.right_top() - Vec2::new(size, 0f32)];
             painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
         };
+        let lower_corner = |index: usize, color: Color32| {
+            let cell = grid.get_cell(index);
+            let size = (grid.cell * 0.22).max(4f32);
+            let points = vec![cell.left_bottom(), cell.left_bottom() - Vec2::new(0f32, size), cell.left_bottom() + Vec2::new(size, 0f32)];
+            painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        };
+        if !on_target {
+            for (index, _) in &self.model.edit.overrides {
+                if *index < swatches.len() {
+                    lower_corner(*index, OVERRIDE_COLOR);
+                }
+            }
+        }
         match on_target {
             // Colors no source color maps to
             true => (0..swatches.len())
@@ -511,7 +523,7 @@ impl App {
         ui.add_space(2f32);
         ui.weak(match on_target {
             true => "grey corner: no source color maps here",
-            false => "orange corner: shares its target color with another color of its range",
+            false => "orange corner: shares its target color with another color of its range · blue: overridden",
         });
         grid.get_hovered().map(|index| match on_target {
             true => Focus::Target(index),
@@ -539,6 +551,24 @@ impl App {
         self.focus_in_preview = in_preview.is_some();
         pointed = pointed.or(in_preview);
         pointed
+    }
+
+    fn apply_graph_action(&mut self, action: GraphAction) {
+        match action {
+            GraphAction::Arm(armed) => self.armed = armed,
+            GraphAction::Override(source, None) => {
+                self.model.edit.set_override(source, None);
+                self.armed = None;
+            }
+            // Only to colors of the target range; elsewhere, the pick stays
+            GraphAction::Override(source, Some(target)) if self.model.can_override(source, target) => {
+                let natural = self.model.mapped.as_ref().and_then(|mapped| mapped.natural[source]);
+                let chosen = Some(target).filter(|target| natural != Some(*target));
+                self.model.edit.set_override(source, chosen);
+                self.armed = None;
+            }
+            GraphAction::Override(..) => (),
+        }
     }
 
     /// Asks what to do with unsaved edits before closing or replacing them
@@ -606,8 +636,11 @@ impl eframe::App for App {
             .default_size(520f32)
             .show(ui, |ui| pointed = self.show_palettes(ui));
         egui::CentralPanel::default().show(ui, |ui| {
-            let in_graph = crate::graph::show_graph(ui, &self.model, self.focus);
-            pointed = pointed.or(in_graph);
+            let in_graph = crate::graph::show_graph(ui, &self.model, self.focus, self.armed);
+            pointed = pointed.or(in_graph.hovered);
+            if let Some(action) = in_graph.action {
+                self.apply_graph_action(action);
+            }
         });
         self.focus = pointed;
         let held = ui.input(|input| input.pointer.any_down());

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use dpal::LoadedImage;
-use dpal::color_palette::{Palette, PaletteIndex, PaletteMapping, SourceTransform};
+use dpal::color_palette::{Palette, PaletteIndex, PaletteMapping, StoredMapping};
 use dpal_widgets::{Numbers, Swatch};
 
 /// A range of a palette, as the views use it
@@ -87,35 +87,6 @@ fn create_swatches(palette: &Palette) -> Vec<Swatch> {
         .collect()
 }
 
-/// What is edited and saved: the transforms and the range pairs
-#[derive(Clone, PartialEq, Default, Debug)]
-pub struct Edit {
-    pub transforms: Vec<SourceTransform>,
-    pub pairs: Vec<(String, String)>,
-}
-
-impl Edit {
-    pub fn get_target(&self, source: &str) -> Option<&str> {
-        self.pairs
-            .iter()
-            .find(|(from, _)| from == source)
-            .map(|(_, to)| to.as_str())
-    }
-
-    /// Maps the source range to `target`, or unmaps it
-    pub fn set_target(&mut self, source: &str, target: Option<String>) {
-        let position = self.pairs.iter().position(|(from, _)| from == source);
-        match (position, target) {
-            (Some(position), Some(target)) => self.pairs[position].1 = target,
-            (Some(position), None) => {
-                self.pairs.remove(position);
-            }
-            (None, Some(target)) => self.pairs.push((source.to_string(), target)),
-            (None, None) => (),
-        }
-    }
-}
-
 /// The source palette transformed and mapped
 pub struct Mapped {
     /// Source colors after the transforms, with the lightness they are
@@ -124,6 +95,11 @@ pub struct Mapped {
     /// Target index of each source index; None where its range is not
     /// mapped
     pub targets: Vec<Option<usize>>,
+    /// The targets without overrides: what lightness and spreading give
+    pub natural: Vec<Option<usize>>,
+    /// Source indices whose target is darker than that of a darker color
+    /// of their range, or lighter than that of a lighter one
+    pub out_of_order: Vec<bool>,
     /// Source indices mapped to each target index
     pub users: Vec<Vec<usize>>,
     pub problems: Vec<String>,
@@ -139,7 +115,8 @@ pub enum Focus {
 pub struct Model {
     pub source: Option<Side>,
     pub target: Option<Side>,
-    pub edit: Edit,
+    /// The mapping as edited
+    pub edit: StoredMapping,
     pub mapped: Option<Mapped>,
     /// Source ranges left out of the graph
     pub hidden: BTreeSet<String>,
@@ -153,7 +130,7 @@ impl Model {
         Model {
             source: None,
             target: None,
-            edit: Edit::default(),
+            edit: StoredMapping::default(),
             mapped: None,
             hidden: BTreeSet::new(),
             numbers: Numbers {
@@ -172,21 +149,48 @@ impl Model {
         };
         let transformed = source.palette.clone().apply_source_transforms(&self.edit.transforms);
         let (mapping, problems) =
-            PaletteMapping::create_lenient(&self.edit.pairs, source.palette.get_range_set(), target.palette.get_range_set());
-        let targets: Vec<Option<usize>> = transformed
-            .get_mapped_indices(&mapping, &target.palette)
-            .into_iter()
-            .map(|index| index.map(|index| index.get_position()))
-            .collect();
+            PaletteMapping::create_lenient(&self.edit, source.palette.get_range_set(), target.palette.get_range_set());
+        let get_positions = |mapping: &PaletteMapping| -> Vec<Option<usize>> {
+            transformed
+                .get_mapped_indices(mapping, &target.palette)
+                .into_iter()
+                .map(|index| index.map(|index| index.get_position()))
+                .collect()
+        };
+        let targets = get_positions(&mapping);
+        let natural = get_positions(&mapping.create_without_overrides());
         let mut users = vec![vec![]; target.palette.len()];
         for (index, mapped) in targets.iter().enumerate() {
             if let Some(mapped) = mapped {
                 users[*mapped].push(index);
             }
         }
+        let transformed_swatches = create_swatches(&transformed);
+        // Pairs of a range's colors whose targets go the other way round
+        let mut out_of_order = vec![false; targets.len()];
+        for range in &source.ranges {
+            let placed: Vec<(f32, f32, usize)> = range
+                .core
+                .iter()
+                .filter_map(|index| {
+                    let target_index = targets[*index]?;
+                    Some((transformed_swatches[*index].lightness, target.swatches[target_index].lightness, *index))
+                })
+                .collect();
+            for (lightness, target_lightness, index) in &placed {
+                for (other_lightness, other_target, other) in &placed {
+                    if lightness < other_lightness && target_lightness > other_target {
+                        out_of_order[*index] = true;
+                        out_of_order[*other] = true;
+                    }
+                }
+            }
+        }
         self.mapped = Some(Mapped {
-            transformed: create_swatches(&transformed),
+            transformed: transformed_swatches,
             targets,
+            natural,
+            out_of_order,
             users,
             problems,
         });
@@ -209,6 +213,32 @@ impl Model {
             (Some(Focus::Source(index)), Some(mapped)) => mapped.targets.get(index).copied().flatten().into_iter().collect(),
             _ => vec![],
         }
+    }
+
+    /// Whether the target color is in the target range the source
+    /// color's range maps to
+    pub fn can_override(&self, source_index: usize, target_index: usize) -> bool {
+        let (Some(source), Some(target)) = (&self.source, &self.target) else {
+            return false;
+        };
+        let range = &source.ranges[source.owner[source_index]];
+        self.edit
+            .get_target(&range.name)
+            .and_then(|name| target.find_range(name))
+            .is_some_and(|target_range| target.ranges[target_range].members.contains(&target_index))
+    }
+
+    /// Overrides that give what the colors would map to anyway
+    pub fn get_redundant_overrides(&self) -> Vec<usize> {
+        let Some(mapped) = &self.mapped else {
+            return vec![];
+        };
+        self.edit
+            .overrides
+            .iter()
+            .filter(|(from, to)| mapped.natural.get(*from) == Some(&Some(*to)))
+            .map(|(from, _)| *from)
+            .collect()
     }
 
     /// Colors of the source range and how many target colors they become
@@ -236,7 +266,14 @@ impl Model {
                 )];
                 match mapped.targets[index] {
                     Some(target_index) => {
-                        lines.push(format!("→ {}", describe_target(target_index)));
+                        let mut line = format!("→ {}", describe_target(target_index));
+                        if let Some(natural) = mapped.natural[index].filter(|_| self.edit.get_override(index).is_some()) {
+                            line += &format!(" · overridden, natural {natural}");
+                        }
+                        if mapped.out_of_order[index] {
+                            line += " · out of order";
+                        }
+                        lines.push(line);
                         let others: Vec<String> = mapped.users[target_index]
                             .iter()
                             .filter(|other| **other != index)

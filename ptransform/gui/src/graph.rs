@@ -8,6 +8,9 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Str
 use crate::model::{Focus, Model, RangeInfo, Side};
 
 pub const WARNING_COLOR: Color32 = Color32::from_rgb(230, 160, 60);
+pub const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
+/// Lines of overridden colors
+pub const OVERRIDE_COLOR: Color32 = Color32::from_rgb(110, 170, 255);
 const NAME_WIDTH: f32 = 170f32;
 const ROW: f32 = 24f32;
 /// Height of the lines between the source rows and the target row
@@ -65,16 +68,34 @@ fn create_groups<'a>(model: &Model, source: &'a Side, target: &'a Side) -> Vec<G
     groups
 }
 
-/// Draws the graph in the rest of `ui`; returns the color pointed at
-pub fn show_graph(ui: &mut egui::Ui, model: &Model, focus: Option<Focus>) -> Option<Focus> {
+/// What the pointer did in the graph
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GraphAction {
+    /// A source color was picked to override, or the pick dropped
+    Arm(Option<usize>),
+    /// The source color is to map to the target color, or as its
+    /// lightness gives
+    Override(usize, Option<usize>),
+}
+
+#[derive(Default)]
+pub struct GraphResponse {
+    pub hovered: Option<Focus>,
+    pub action: Option<GraphAction>,
+}
+
+/// Draws the graph in the rest of `ui`; `armed` is the source color
+/// picked to override
+pub fn show_graph(ui: &mut egui::Ui, model: &Model, focus: Option<Focus>, armed: Option<usize>) -> GraphResponse {
+    let mut result = GraphResponse::default();
     let (Some(source), Some(target), Some(mapped)) = (&model.source, &model.target, &model.mapped) else {
         ui.weak("Open a source and a target palette, each with its ranges.");
-        return None;
+        return result;
     };
     let groups = create_groups(model, source, target);
     if groups.is_empty() {
         ui.weak("Every source range is hidden.");
-        return None;
+        return result;
     }
     // Wide enough for every lightness shown, in tens
     let highest = source
@@ -112,9 +133,10 @@ pub fn show_graph(ui: &mut egui::Ui, model: &Model, focus: Option<Focus>) -> Opt
     let mut hovered: Option<(f32, Focus)> = None;
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         let height: f32 = groups.iter().map(Group::get_height).sum();
-        let (area, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+        let (area, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click_and_drag());
         let painter = ui.painter_at(area);
-        let pointer = response.hover_pos();
+        let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
+        let mut armed_point = None;
         let mut consider = |position: Pos2, candidate: Focus| {
             if let Some(pointer) = pointer {
                 let distance = position.distance(pointer);
@@ -189,9 +211,14 @@ pub fn show_graph(ui: &mut egui::Ui, model: &Model, focus: Option<Focus>) -> Opt
                         continue;
                     };
                     let start = Pos2::new(get_x(mapped.transformed[*index].lightness), y + RADIUS);
-                    let stroke = match focused_sources.contains(index) {
-                        true => Stroke::new(2f32, strong),
-                        false => Stroke::new(1f32, weak.gamma_multiply(0.45)),
+                    let stroke = if focused_sources.contains(index) {
+                        Stroke::new(2f32, strong)
+                    } else if mapped.out_of_order[*index] {
+                        Stroke::new(1.5, ERROR_COLOR)
+                    } else if model.edit.get_override(*index).is_some() {
+                        Stroke::new(1.5, OVERRIDE_COLOR)
+                    } else {
+                        Stroke::new(1f32, weak.gamma_multiply(0.45))
                     };
                     painter.line_segment([start, *end - Vec2::new(0f32, RADIUS)], stroke);
                 }
@@ -225,11 +252,18 @@ pub fn show_graph(ui: &mut egui::Ui, model: &Model, focus: Option<Focus>) -> Opt
                 for index in &range.core {
                     let point = Pos2::new(get_x(mapped.transformed[*index].lightness), y);
                     let merged = mapped.targets[*index].is_some_and(|mapped_index| shared[&mapped_index] > 1);
-                    let outline = match merged {
-                        true => Stroke::new(2f32, WARNING_COLOR),
-                        false => Stroke::new(1f32, Color32::from_black_alpha(160)),
+                    let outline = if mapped.out_of_order[*index] {
+                        Stroke::new(2f32, ERROR_COLOR)
+                    } else if merged {
+                        Stroke::new(2f32, WARNING_COLOR)
+                    } else {
+                        Stroke::new(1f32, Color32::from_black_alpha(160))
                     };
                     painter.circle(point, RADIUS, source.swatches[*index].color, outline);
+                    if armed == Some(*index) {
+                        painter.circle_stroke(point, RADIUS + 3f32, Stroke::new(2f32, OVERRIDE_COLOR));
+                        armed_point = Some(point);
+                    }
                     if focused_sources.contains(index) {
                         painter.circle_stroke(point, RADIUS + 2.5, Stroke::new(1.5, strong));
                     }
@@ -285,6 +319,40 @@ pub fn show_graph(ui: &mut egui::Ui, model: &Model, focus: Option<Focus>) -> Opt
             }
             top += group.get_height();
         }
+        // The override being made, from the picked color to the pointer
+        if let (Some(start), Some(end)) = (armed_point, pointer) {
+            painter.add(egui::Shape::dashed_line(&[start, end], Stroke::new(1.5, OVERRIDE_COLOR), 5f32, 4f32));
+        }
+        let pointed = hovered.map(|(_, focus)| focus);
+        result.action = get_action(&response, pointed, armed);
     });
-    hovered.map(|(_, focus)| focus)
+    result.hovered = hovered.map(|(_, focus)| focus);
+    result
+}
+
+/// Click or drag from a source color to a target color overrides it; a
+/// right click removes the override
+fn get_action(response: &egui::Response, pointed: Option<Focus>, armed: Option<usize>) -> Option<GraphAction> {
+    if response.secondary_clicked() {
+        return match pointed {
+            Some(Focus::Source(index)) => Some(GraphAction::Override(index, None)),
+            _ => Some(GraphAction::Arm(None)),
+        };
+    }
+    if response.drag_started()
+        && let Some(Focus::Source(index)) = pointed
+    {
+        return Some(GraphAction::Arm(Some(index)));
+    }
+    if response.drag_stopped() || response.clicked() {
+        return match (pointed, armed) {
+            (Some(Focus::Target(target)), Some(source)) => Some(GraphAction::Override(source, Some(target))),
+            (Some(Focus::Source(index)), Some(source)) if index == source && response.clicked() => Some(GraphAction::Arm(None)),
+            (Some(Focus::Source(index)), _) if response.clicked() => Some(GraphAction::Arm(Some(index))),
+            // A drag let go over a source color keeps the pick
+            (Some(Focus::Source(_)), _) => None,
+            _ => Some(GraphAction::Arm(None)),
+        };
+    }
+    None
 }

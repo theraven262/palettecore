@@ -3,7 +3,7 @@
 use dpal::color_palette::SourceTransform;
 use eframe::egui::{self, SliderClamping};
 
-use crate::graph::WARNING_COLOR;
+use crate::graph::{ERROR_COLOR, WARNING_COLOR};
 use crate::model::Model;
 
 pub fn show_transforms(ui: &mut egui::Ui, model: &mut Model) {
@@ -86,6 +86,7 @@ pub fn show_pairs(ui: &mut egui::Ui, model: &mut Model) {
         return;
     };
     let mut changes: Vec<(String, Option<String>)> = vec![];
+    let mut spread_changes: Vec<(String, Option<f32>)> = vec![];
     let mut toggled: Vec<String> = vec![];
     let mut hide_all = false;
     ui.horizontal(|ui| {
@@ -108,7 +109,7 @@ pub fn show_pairs(ui: &mut egui::Ui, model: &mut Model) {
             }
         }
     });
-    egui::Grid::new("pairs").num_columns(4).striped(true).show(ui, |ui| {
+    egui::Grid::new("pairs").num_columns(5).striped(true).show(ui, |ui| {
         for range in &source.ranges {
             let mut shown = !model.hidden.contains(&range.name);
             if ui.checkbox(&mut shown, "").on_hover_text("show in the graph").changed() {
@@ -135,6 +136,25 @@ pub fn show_pairs(ui: &mut egui::Ui, model: &mut Model) {
             if chosen != current {
                 changes.push((range.name.clone(), chosen));
             }
+            let reach = model.edit.get_spread(&range.name);
+            ui.horizontal(|ui| {
+                let mut spread = reach.is_some();
+                if ui
+                    .checkbox(&mut spread, "spread")
+                    .on_hover_text("keep the range's colors on target colors of their own where that costs little lightness")
+                    .changed()
+                {
+                    spread_changes.push((range.name.clone(), spread.then_some(DEFAULT_REACH)));
+                }
+                if let Some(mut value) = reach {
+                    let response = ui
+                        .add(egui::DragValue::new(&mut value).range(0f32..=100f32).speed(0.1).max_decimals(1))
+                        .on_hover_text("reach: the most lightness error, in total, taken on to keep two colors apart");
+                    if response.changed() {
+                        spread_changes.push((range.name.clone(), Some(value)));
+                    }
+                }
+            });
             match model.get_counts(range).filter(|_| current.is_some() && !missing) {
                 Some((colors, distinct)) if distinct < colors => {
                     ui.label(format!("{colors}→{distinct}"))
@@ -168,6 +188,9 @@ pub fn show_pairs(ui: &mut egui::Ui, model: &mut Model) {
     for (from, to) in changes {
         model.edit.set_target(&from, to);
     }
+    for (name, reach) in spread_changes {
+        model.edit.set_spread(&name, reach);
+    }
     if hide_all {
         model.hidden = source.ranges.iter().map(|range| range.name.clone()).collect();
     }
@@ -176,4 +199,41 @@ pub fn show_pairs(ui: &mut egui::Ui, model: &mut Model) {
             model.hidden.insert(name);
         }
     }
+    show_overrides(ui, model);
+}
+
+/// Reach of a range when spreading is turned on
+const DEFAULT_REACH: f32 = 6f32;
+
+/// How many colors are overridden, which of those are no longer needed,
+/// and colors out of order
+fn show_overrides(ui: &mut egui::Ui, model: &mut Model) {
+    let count = model.edit.overrides.len();
+    let redundant = model.get_redundant_overrides();
+    let out_of_order = model
+        .mapped
+        .as_ref()
+        .map_or(0, |mapped| mapped.out_of_order.iter().filter(|out| **out).count());
+    ui.add_space(6f32);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("{count} overridden colors"));
+        if ui.add_enabled(count > 0, egui::Button::new("Clear all")).clicked() {
+            model.edit.overrides.clear();
+        }
+        if !redundant.is_empty() {
+            ui.colored_label(WARNING_COLOR, format!("{} give what the color maps to anyway", redundant.len()));
+            if ui.button("Clear those").clicked() {
+                for index in redundant {
+                    model.edit.set_override(index, None);
+                }
+            }
+        }
+    });
+    if out_of_order > 0 {
+        ui.colored_label(
+            ERROR_COLOR,
+            format!("{out_of_order} colors map out of lightness order within their range"),
+        );
+    }
+    ui.weak("in the graph: click or drag from a source color to a target color to override it; right-click removes the override");
 }
