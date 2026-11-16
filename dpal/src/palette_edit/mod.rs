@@ -14,8 +14,10 @@ use crate::color::ConvertibleColor;
 use crate::color_palette::RangeDefinition;
 
 mod output;
+mod preview;
 
 pub use output::{PaletteFormat, save_colors};
+pub use preview::{IndexSource, PreviewImage, read_preview_image};
 
 /// A number an operation uses: the same for every index, or varying along
 /// a range's core colors from the darkest to the lightest

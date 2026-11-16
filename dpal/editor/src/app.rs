@@ -6,10 +6,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dpal::LoadedImage;
 use dpal::color_palette::{PaletteConstructionError, PaletteError, RangeDefinition, RangeSet};
-use dpal::palette_edit::{Operation, PaletteEdit, PaletteFormat, Setting, Step, save_colors};
+use dpal::palette_edit::{Operation, PaletteEdit, PaletteFormat, Setting, Step, read_preview_image, save_colors};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
 
 use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
+use crate::preview::Preview;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
@@ -127,6 +128,12 @@ pub struct App {
     edit: Watched,
     /// Where the edited colors are exported
     output: Option<PathBuf>,
+    /// The texture or screenshot previewed
+    preview_file: Watched,
+    preview: Preview,
+    show_preview: bool,
+    /// The hovered color was pointed at in the preview
+    hovered_in_preview: bool,
     palette_size: (usize, usize),
     model: Model,
     /// The definitions as last loaded or saved
@@ -159,12 +166,21 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(palette: Option<PathBuf>, ranges: Option<PathBuf>, edit: Option<PathBuf>) -> Self {
+    pub fn new(
+        palette: Option<PathBuf>,
+        ranges: Option<PathBuf>,
+        edit: Option<PathBuf>,
+        preview: Option<PathBuf>,
+    ) -> Self {
         let mut app = App {
             palette: Watched::default(),
             ranges: Watched::default(),
             edit: Watched::default(),
             output: None,
+            preview_file: Watched::default(),
+            preview: Preview::new(),
+            show_preview: preview.is_some(),
+            hovered_in_preview: false,
             palette_size: (0, 0),
             model: Model::new(),
             saved_definitions: vec![],
@@ -187,6 +203,7 @@ impl App {
         let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
         app.palette.path = palette.map(absolute);
         app.ranges.path = ranges.map(absolute);
+        app.preview_file.path = preview.map(absolute);
         app.load_palette();
         app.load_ranges();
         if let Some(edit) = edit {
@@ -243,6 +260,25 @@ impl App {
         }
         self.update();
         self.check_file();
+        // Indices are found against the source colors
+        self.load_preview();
+    }
+
+    fn load_preview(&mut self) {
+        let Some(path) = self.preview_file.path.clone() else {
+            return;
+        };
+        self.preview_file.modified = get_modified(&path);
+        match read_preview_image(&path, &self.model.source) {
+            Ok(image) => {
+                self.preview.set_image(Some(image));
+                self.preview_file.problem = None;
+            }
+            Err(error) => {
+                self.preview.set_image(None);
+                self.preview_file.problem = Some(error.to_string());
+            }
+        }
     }
 
     fn load_ranges(&mut self) {
@@ -500,6 +536,8 @@ impl App {
         };
         if changed(&self.palette) {
             self.load_palette();
+        } else if changed(&self.preview_file) {
+            self.load_preview();
         }
         if changed(&self.ranges) {
             match self.is_ranges_dirty() {
@@ -679,6 +717,8 @@ impl App {
                 ui.selectable_value(&mut self.model.view, View::Result, "Result");
                 ui.separator();
             }
+            ui.checkbox(&mut self.show_preview, "Preview")
+                .on_hover_text("show a texture or screenshot with the colors shown");
             ui.checkbox(&mut self.model.show_lightness, "Lightness")
                 .on_hover_text("print each color's perceived lightness over it");
             ui.checkbox(&mut self.model.show_indices, "Indices");
@@ -752,6 +792,29 @@ impl App {
                 }
             }
         });
+    }
+
+    fn show_preview_pane(&mut self, ui: &mut egui::Ui, interaction: &mut Interaction) {
+        ui.horizontal(|ui| {
+            if ui
+                .button(format!("Image: {}", self.preview_file.get_name()))
+                .on_hover_text("open a texture or screenshot; it reloads when it changes")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("image", &["png", "bmp", "gif", "tga", "jpg", "jpeg"])
+                    .pick_file()
+            {
+                self.preview_file.path = Some(path);
+                self.load_preview();
+            }
+        });
+        if let Some(problem) = &self.preview_file.problem {
+            ui.colored_label(ERROR_COLOR, problem);
+        }
+        let elsewhere = self.hovered.filter(|_| !self.hovered_in_preview);
+        let shown = crate::preview::show_preview(ui, &mut self.preview, &self.model, elsewhere);
+        self.hovered_in_preview = shown.hovered.is_some();
+        interaction.merge(shown);
     }
 
     /// The hovered color, in a box of fixed height so that what follows
@@ -1025,6 +1088,13 @@ impl eframe::App for App {
                 .show(ui, |ui| crate::steps::show_steps(ui, &mut self.model));
         }
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.show_preview {
+                let width = ui.available_width() * 0.5;
+                egui::Panel::right("preview")
+                    .resizable(true)
+                    .default_size(width)
+                    .show(ui, |ui| self.show_preview_pane(ui, &mut interaction));
+            }
             if self.model.definitions.is_empty() || self.model.swatches.is_empty() {
                 return;
             }

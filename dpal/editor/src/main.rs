@@ -5,6 +5,7 @@ mod app;
 mod chart;
 mod grid;
 mod model;
+mod preview;
 mod steps;
 mod strips;
 
@@ -24,11 +25,14 @@ struct Cli {
     /// Color steps, which name their own palette and ranges
     #[arg(long)]
     steps: Option<PathBuf>,
+    /// A texture or screenshot to see the colors on
+    #[arg(long)]
+    preview: Option<PathBuf>,
 }
 
 fn main() -> eframe::Result {
     let cli = Cli::parse();
-    let app = app::App::new(cli.palette, cli.ranges, cli.steps);
+    let app = app::App::new(cli.palette, cli.ranges, cli.steps, cli.preview);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("dpal editor")
