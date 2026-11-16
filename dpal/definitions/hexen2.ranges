@@ -1,281 +1,300 @@
 [
+//Grayscale
 (
     name: "Grayscale",
     colors: [
         [0, 31]
     ]
 ),
+//SteelBlue
 (
     name: "SteelBlue",
     colors: [
         [32, 47]
     ],
     darker: Some([
-        [0, 0]
+        [1, 2]
     ]),
     lighter: Some([
         [26, 31]
     ])
 ),
+//MarbleBrown
 (
     name: "MarbleBrown",
     colors: [
         [48, 63]
     ],
     darker: Some([
-        [112, 112],
-        [0, 2]
+        [1, 3],
+        [208, 208]
     ]),
     lighter: Some([
         [19, 31]
     ])
 ),
+//GhostGreen
 (
     name: "GhostGreen",
     colors: [
         [64, 79]
     ],
     darker: Some([
-        [96, 96],
-        [0, 2]
+        [1, 3],
+        [96, 96]
     ]),
     lighter: Some([
-        [26, 31]
+        [25, 31]
     ])
 ),
+//SandBrown
 (
     name: "SandBrown",
     colors: [
         [80, 95]
     ],
     darker: Some([
-        [160, 160],
-        [112, 112],
-        [0, 2]
+        [1, 3],
+        [208, 208],
+        [224, 224]
     ]),
     lighter: Some([
         [23, 31]
     ])
 ),
+//Emerald
 (
     name: "Emerald",
     colors: [
         [96, 111]
     ],
     darker: Some([
-        [0, 2]
+        [1, 3]
     ]),
     lighter: Some([
-        [76, 79],
-        [26, 31]
+        [26, 31],
+        [75, 79]
     ])
 ),
+//DirtBrown
 (
     name: "DirtBrown",
     colors: [
         [112, 127]
     ],
     darker: Some([
-        [0, 2]
+        [1, 3]
     ]),
     lighter: Some([
-        [237, 238],
+        [23, 31],
         [95, 95],
-        [23, 31]
-    ])    
+        [237, 238]
+    ])
 ),
+//Red
 (
     name: "Red",
     colors: [
         [128, 143]
     ],
     darker: Some([
-        [0, 1]
+        [1, 3]
     ]),
     lighter: Some([
-        [252, 254],
+        [28, 31],
         [173, 175],
-        [29, 31]
-    ]) 
+        [252, 254]
+    ])
 ),
+//Blue
 (
     name: "Blue",
     colors: [
         [144, 159]
     ],
     darker: Some([
-        [0, 0],
+        [1, 2],
         [32, 33]
     ]),
     lighter: Some([
-        [47, 47],
-        [26, 31]
-    ]) 
+        [26, 31],
+        [47, 47]
+    ])
 ),
+//Gold
 (
     name: "Gold",
     colors: [
         [160, 175]
     ],
     darker: Some([
-        [112, 112],
-        [0, 2]
+        [1, 3],
+        [112, 112]
     ]),
     lighter: Some([
-        [29, 31]
+        [28, 31]
     ])
 ),
+//Green
 (
     name: "Green",
     colors: [
         [176, 191]
     ],
     darker: Some([
-        [0, 2]
+        [1, 2]
     ]),
     lighter: Some([
-        [77, 79],
-        [26, 31]
+        [25, 31],
+        [77, 79]
     ])
 ),
+//DullRed
 (
     name: "DullRed",
     colors: [
         [192, 199]
     ],
     darker: Some([
-        [128, 130],
-        [0, 0]
+        [1, 3],
+        [128, 130]
     ]),
     lighter: Some([
-        [126, 127],
-        [237, 238],
+        [23, 31],
         [95, 95],
-        [23, 31]
+        [126, 126],
+        [232, 238]
     ])
 ),
+//ReddishBrown
 (
     name: "ReddishBrown",
     colors: [
         [200, 207]
     ],
     darker: Some([
-        [128, 129],
-        [0, 0]
+        [1, 3],
+        [112, 113]
     ]),
     lighter: Some([
-        [130, 130],
-        [126, 127],
-        [237, 238],
+        [23, 31],
         [95, 95],
-        [23, 31]
+        [126, 127],
+        [198, 199],
+        [232, 238]
     ])
 ),
+//DustBrown
 (
     name: "DustBrown",
     colors: [
         [208, 223]
     ],
     darker: Some([
-        [0, 3]
+        [1, 3]
     ]),
     lighter: Some([
         [21, 31]
     ])
 ),
+//YellowBrown
 (
     name: "YellowBrown",
     colors: [
         [224, 231]
     ],
     darker: Some([
-        [112, 113],
-        [0, 2]
+        [1, 3],
+        [112, 113]
     ]),
     lighter: Some([
-        [86, 95],
-        [23, 31]
+        [23, 31],
+        [86, 95]
     ])
 ),
+//SkinBrown
 (
     name: "SkinBrown",
     colors: [
         [232, 238]
     ],
     darker: Some([
-        [112, 124],
-        [0, 2]
+        [1, 2],
+        [112, 124]
     ]),
     lighter: Some([
-        [95, 95],
-        [23, 31]
+        [23, 31],
+        [95, 95]
     ])
 ),
+//Violet
 (
     name: "Violet",
     colors: [
         [239, 242]
     ],
     darker: Some([
-        [144, 146],
         [0, 0],
-        [32, 33]
+        [32, 33],
+        [144, 147]
     ]),
     lighter: Some([
-        [157, 159],
+        [26, 31],
         [47, 47],
-        [26, 31]
+        [158, 159]
     ])
 ),
+//AcidGreen
 (
     name: "AcidGreen",
     colors: [
         [243, 246]
     ],
     darker: Some([
-        [96, 104],
-        [0, 2]
+        [1, 3],
+        [96, 105]
     ]),
     lighter: Some([
-        [79, 79],
-        [26, 31]
+        [25, 31]
     ])
 ),
+//DarkBlue
 (
     name: "DarkBlue",
     colors: [
         [247, 250]
     ],
     darker: Some([
-        [32, 34],
-        [0, 0]
+        [1, 4],
+        [144, 148]
     ]),
     lighter: Some([
-        [46, 47],
-        [26, 31]
+        [26, 31],
+        [47, 47]
     ])
 ),
+//Lava
 (
     name: "Lava",
     colors: [
         [251, 254]
     ],
     darker: Some([
-        [128, 140],
-        [0, 1]
+        [1, 3],
+        [128, 141]
     ]),
     lighter: Some([
-        [173, 175],
-        [29, 31]
+        [28, 31],
+        [173, 175]
     ])
 ),
+//JustWhite
 (
     name: "JustWhite",
     colors: [
         [255, 255]
     ],
     darker: Some([
-        [0, 30]
+        [1, 30]
     ])
-),
-]
+)]
