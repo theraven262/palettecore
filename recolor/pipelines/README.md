@@ -39,21 +39,47 @@ map or palette it reads, in another program updates the window too.
 
 - **Graph:** right-click the background to add a node; drag from a port to
   another to connect (dropping an optional input on nothing disconnects
-  it); drag nodes to move them; Delete removes the selected node;
+  it); drag nodes to move them; Delete removes the selected nodes;
   double-click opens its preview. Ctrl+scroll zooms, dragging the
   background pans. The **preview pane** beside the graph shows the
   selected node.
+- **Selecting:** click a node to select it alone; Shift- or Ctrl-click
+  adds it or takes it out; Shift+drag on the background selects every node
+  the box touches; Ctrl+A selects all; a click on the background clears the
+  selection. Selected nodes move, collapse (C), duplicate and delete
+  together; the inspector shows the one clicked last.
+- **Copy and paste:** Ctrl+C or Ctrl+X puts the selected nodes on the
+  clipboard as text, so they can go into another pipeline too; Ctrl+V
+  pastes them at the pointer under free names. Wires between copied nodes
+  follow the copies; inputs from other nodes keep reading those nodes, or
+  are disconnected when the pipeline has no node of that name. Whether a
+  node is written to a file is not copied.
+- **Groups:** a group node has a port for each input and output of its
+  group and shows its first output. Its inspector edits the settings the
+  group exposes, with the same controls as the node they set. Double-click
+  it (or Edit group) to enter it: the graph shows the group's nodes,
+  previewed with this group node's inputs, and edits go to the group file,
+  saved with the pipeline (Ctrl+S); the trail above the graph leads back
+  out. Inside, add Input nodes for the group's inputs, mark outputs with
+  "output of the group", and expose a node's fields under "Group
+  settings". **Group…** (Ctrl+G) moves the selected nodes into a new group
+  file, and Ungroup puts copies of a group's nodes back in its place.
+- **Collapsing:** the triangle in a node's header, C, or its context menu
+  hides the node's result, leaving its header and ports; Collapse all and
+  Expand all do every node. Collapsed nodes are saved with the pipeline.
 - **Pinning:** P, a node's context menu or the Pin button keeps one node
   in the previews while you select and edit others, to watch a result
-  further down while changing settings before it.
+  further down while changing settings before it. The pane beside the
+  graph shows it; in the Preview, it is shown in a pane beside the node
+  opened, so it stays in view while you paint.
 - **Inspector:** the selected node's name and settings, and whether it is
   written to a file.
 - **Preview:** zoomable (Ctrl+scroll); point at a pixel to see its index,
   range and real lightness. Masks of the same size can be drawn over an
   image. **Wrap** repeats the image over the whole view to check how it
   tiles; scroll or drag to move it (the middle button while painting).
-- **Painting:** select a Paint node (with nothing pinned) and open the
-  Preview. Pencil (B),
+- **Painting:** open a Paint node in the Preview (double-click it, or
+  select it and choose Preview). Pencil (B),
   eraser (E; the right button erases with any tool), fill (G: the connected
   pixels of one range in what is shown, or of one value on the layer alone;
   Shift fills all of them), line (L), rectangle (R; Shift for the outline)
@@ -83,7 +109,8 @@ Pipeline(
 ```
 
 - An optional `layout: { "node": (x, y) }` section holds node positions for
-  the editor. Evaluation ignores it; nodes without a position are placed
+  the editor, and `collapsed: ["node", ...]` the nodes it draws collapsed.
+  Evaluation ignores both; nodes without a position are placed
   automatically.
 - Saved parameter values are defaults: relative ones are relative to the
   pipeline file, and `--set` or a batch replaces them.
@@ -141,7 +168,7 @@ operations.
 | `Load` | `path` | image, quantised to the nearest palette color; real lightness from the source pixels |
 | `Paint` | `path, kind: Image\|Mask, reference` (optional), `width, height` | a layer painted in the editor and kept in its own file (`path`, may use parameters such as `{input_stem}` for one layer per texture; a missing file is an empty layer). Image layers hold palette indices, unpainted pixels transparent; mask layers are set where painted. `reference` sets the size, `width` and `height` apply without one |
 | `Fill` | `width, height, index` | image of one palette index |
-| `Gradient` | `width, height, range, from, to, direction: Horizontal\|Vertical` | image in `range`, real lightness `from`→`to` (0–1) |
+| `Gradient` | `width, height, range, from, to, direction: Horizontal\|Vertical, falloff: Linear\|Circle\|CircleReversed` (optional, default `Linear`) | image in `range`, real lightness `from`→`to` (0–1) from the first pixel to the last. `Circle` follows a quarter circle, steep at `from` and flat at `to`; `CircleReversed` is flat at `from` and steep at `to` |
 | **Ranges** | | |
 | `Remap` | `input, map` | mapped ranges re-quantised from real lightness; unmapped ranges unchanged. `map` lists `(source, target)` range pairs, `[("Red", "Blue")]`, or is the path of a `.map` file holding such a list |
 | `RemapBy` | `input, by` | every pixel moved into the range of the `by` pixel over it, re-quantised from its own real lightness; pixels `by` doesn't cover, or covers with a fully transparent pixel, are unchanged |
@@ -163,11 +190,86 @@ operations.
 | `Combine` | `base, over, mask` (optional) | `over` wherever `mask` is set (everywhere without a mask) and `over` covers the pixel |
 | `SetAlpha` | `input, mask` | opaque where `mask` is set, fully transparent elsewhere; the indices are kept. Outputs with transparency are saved as RGBA |
 | **Geometry** | | |
-| `ScaleInt` | `input, factor` | each pixel repeated `factor`× in both directions |
+| `Scale` | `input, x, y` (optional, the same as `x` when left out) | nearest-pixel scaling by a factor per axis: `2`, `"2/3"` or `0.75`, kept as an exact fraction. Pixel (x, y) of the result is pixel (⌊x / x factor⌋, ⌊y / y factor⌋) of the input, so the sample grid starts at the top left corner; shift the input first (Crop with `wrap: true`, or Tile with `at`) to sample other pixels. Sizes round up, keeping a partly covered last cell. Older pipelines' `ScaleInt(input, factor)` reads as `Scale` |
 | `Crop` | `input, x, y, width, height, wrap` (optional, default false) | region; must lie inside the image. With `wrap: true` it continues across the edges from the opposite side, so it can start anywhere (negative `x`, `y` too) and be larger than the image |
 | `Tile` | `input, width, height, at` (optional) | image repeated over a new canvas, its corner at `at` |
 | `Mirror` | `input, axis: Horizontal\|Vertical` | flipped left/right or top/bottom |
 | `Rotate` | `input, quarter_turns` | rotated clockwise by 90° steps (negative turns rotate counter-clockwise) |
+| **Numbers** | | |
+| `Number` | `value` | a number |
+| `Math` | `op: Add\|Subtract\|Multiply\|Divide\|Modulo\|Min\|Max, a, b` | `a op b`; `a` and `b` are numbers or number nodes. Modulo never gives a negative result for a positive `b` (−1 mod 16 = 15); dividing by zero is an error |
+| `Round` | `input, mode: Nearest\|Down\|Up` (optional, default `Nearest`) | the number rounded; Nearest rounds halves away from zero |
+| `Size` | `input, axis: Width\|Height` | the width or height of an image |
+| **Groups** | | |
+| `Group` | `path, inputs` (optional), `settings` (optional) | the nodes of a group file used as one node; see [Groups](#groups) |
+| `Input` | `kind: Image\|Mask` | in group files only: an input of the group |
+
+## Numbers
+
+Every numeric setting of a node (sizes, positions and `at` offsets,
+amounts, lightness values, seeds, quarter turns, scale factors) takes
+either a value or the name of a number node, whose number it uses:
+
+```ron
+"width": Size(input: "wall", axis: Width),
+"step": Math(op: Divide, a: "width", b: 3),
+"strip": Gradient(width: "step", height: 64, range: "Grayscale", from: 0.9, to: 0.2),
+"placed": Combine(base: "wall", over: (node: "strip", at: ("step", 0), wrap: false)),
+```
+
+Settings holding whole numbers (sizes, positions, indices, turns) round
+the number to the nearest; a size below 1 or a negative index is an error
+of that node. In the editor every numeric setting has a port: a number
+node connected to it overrides the value, which stays in the file
+(`width: (node: "step", value: 64)`) and comes back when the node is
+disconnected (× in the inspector, or the port's menu). The `amount` port
+takes a number, or an image to read per pixel.
+Groups can have `Input(kind: Number)` inputs, which the group node connects
+to a number node or gives a value: `inputs: {"base": "wall", "length": 64}`.
+
+## Groups
+
+A group file holds nodes that are used together as one node, in any number
+of pipelines, such as a molding profile with its shadow:
+
+```ron
+Group(
+    nodes: {
+        "base": Input(kind: Image),
+        "profile": Gradient(width: 8, height: 64, range: "Grayscale", from: 0.9, to: 0.2),
+        "result": Combine(base: "base", over: (node: "profile", wrap: false)),
+        "shadow": StepMask(input: "result", lightness: 0.4),
+    },
+    outputs: ["result", "shadow"],
+    settings: {"width": ("profile", "width"), "falloff": ("profile", "falloff")},
+)
+```
+
+- **Inputs** are its `Input` nodes: other nodes of the group read them by
+  name, and the node using the group connects them.
+- **Outputs** are the nodes it gives out. Other nodes read the first by the
+  group node's name, and any of them as `group node/output`. A node can
+  output by itself even when it is an input, passing it through.
+- **Settings** expose fields of the group's nodes as `name: (node, field)`;
+  a group node sets them as RON values, and fields it leaves out keep the
+  group file's values.
+- **Paths** in a group file are relative to the group file. Paths with
+  parameters (`{input}`) use the pipeline's parameters.
+- A group has no palette: it uses the palette of the pipeline. Groups can
+  use other groups, but not themselves.
+
+Used in a pipeline, with the path relative to the pipeline file:
+
+```ron
+"top": Group(path: "groups/molding.ron", inputs: {"base": "wall"}, settings: {"width": 16, "falloff": Circle}),
+"edge": Darken(input: "top", amount: 0.3),               // the first output
+"lit": Combine(base: "wall", over: "edge", mask: "top/shadow"),
+```
+
+Before evaluation each group node is replaced by copies of the group's
+nodes, named `group node/node` (`top/profile`), so errors and `--dump` name
+them that way; `--dump top=...` and outputs written from a group node use
+its first output. Node names cannot contain `/`.
 
 ## Examples
 

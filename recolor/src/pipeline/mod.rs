@@ -2,8 +2,10 @@ mod dither;
 mod edit;
 mod format;
 mod graph;
+mod group;
 mod layer;
 mod noise;
+mod number;
 mod session;
 mod template;
 
@@ -12,10 +14,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use format::{
-    Amount, Direction, DitherPattern, Input, InputSlot, Kind, MapSource, MirrorAxis, OP_GROUPS, Op, Output, OutputFormat,
-    PaintKind, PaletteSource, Pipeline,
+    Amount, Direction, DitherPattern, Falloff, Input, InputSlot, Kind, MapSource, MirrorAxis, OP_GROUPS, Op, Output, OutputFormat,
+    GroupShape, PaintKind, PaletteSource, Pipeline, RonText, ShapeCache,
 };
+pub use edit::NodeFragment;
+pub use group::{Expanded, GroupFile, create_setting};
 pub use layer::Layer;
+pub use number::{MathOp, Num, NumberSlot, NumberValue, RoundMode, SizeAxis};
 pub use graph::Structure;
 pub use session::{NodeError, NodeResult, Session, Value};
 

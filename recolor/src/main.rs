@@ -87,9 +87,16 @@ fn run_parallel<T: Sync, E: std::fmt::Display + Send>(
     })
 }
 
-fn load_pipeline(path: &Path, dumps: &[String]) -> Result<(Pipeline, Structure), String> {
+/// The pipeline with its groups expanded, its evaluation order, and the
+/// nodes of `dumps` as the expanded pipeline names them
+fn load_pipeline(path: &Path, dumps: &[String]) -> Result<(Pipeline, Structure, Vec<String>), String> {
     let pipeline = Pipeline::load(path)?;
-    let mut structure = pipeline.check_structure(dumps);
+    let expanded = pipeline
+        .expand_groups(&get_base_dir(path))
+        .map_err(|problems| format!("invalid pipeline {}:{}", path.display(), format_problems(&problems)))?;
+    let dumps: Vec<String> = dumps.iter().map(|dump| expanded.resolve(dump)).collect();
+    let pipeline = expanded.pipeline;
+    let mut structure = pipeline.check_structure(&dumps);
     // Editors keep unconnected nodes, but a run cannot use them
     if let Ok(found) = &structure {
         let problems = pipeline.check_connections(&found.order);
@@ -108,11 +115,13 @@ fn load_pipeline(path: &Path, dumps: &[String]) -> Result<(Pipeline, Structure),
     }
     let structure = structure
         .map_err(|problems| format!("invalid pipeline {}:{}", path.display(), format_problems(&problems)))?;
+    // Nodes inside groups may go unused where a group's other outputs are
     structure
         .unused
         .iter()
+        .filter(|node| !node.contains('/'))
         .for_each(|node| eprintln!("warning: node \"{node}\" is not used by any output"));
-    Ok((pipeline, structure))
+    Ok((pipeline, structure, dumps))
 }
 
 fn get_base_dir(pipeline_path: &Path) -> PathBuf {
@@ -129,11 +138,12 @@ fn run(
     dumps: Vec<(String, String)>,
 ) -> Result<ExitCode, String> {
     let dump_nodes: Vec<String> = dumps.iter().map(|(node, _)| node.clone()).collect();
-    let (pipeline, structure) = load_pipeline(pipeline_path, &dump_nodes)?;
+    let (pipeline, structure, dump_nodes) = load_pipeline(pipeline_path, &dump_nodes)?;
     let base_dir = get_base_dir(pipeline_path);
     let dumps: Vec<Dump> = dumps
         .into_iter()
-        .map(|(node, path)| Dump {
+        .zip(dump_nodes)
+        .map(|((_, path), node)| Dump {
             node,
             path: make_absolute(&path),
         })
@@ -173,7 +183,7 @@ fn run(
 }
 
 fn validate(pipeline_path: &Path, sets: Vec<(String, String)>) -> Result<ExitCode, String> {
-    let (pipeline, structure) = load_pipeline(pipeline_path, &[])?;
+    let (pipeline, structure, _) = load_pipeline(pipeline_path, &[])?;
     // Values saved in the pipeline, overridden from the command line
     let mut params = pipeline.get_param_values();
     params.extend(sets.into_iter().map(|(name, value)| (name, make_absolute(&value))));

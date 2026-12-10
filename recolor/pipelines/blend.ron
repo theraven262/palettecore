@@ -34,7 +34,7 @@ Pipeline(
         "strip": Gradient(width: 64, height: 4, range: "Grayscale", from: 0.9, to: 0.4),
         "with_strip": Combine(base: "lifted", over: (node: "strip", wrap: false)),
 
-        "doubled": ScaleInt(input: "with_strip", factor: 2),
+        "doubled": Scale(input: "with_strip", x: 2, y: 2),
     },
     outputs: {
         "doubled": "{out}",

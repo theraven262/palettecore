@@ -13,7 +13,8 @@ use eframe::egui::{
 };
 use recolor::batch::{check_batch_paths, list_files};
 use recolor::pipeline::{
-    Kind, Layer, NodeError, Op, Output, OutputFormat, PaintKind, Pipeline, Session, Value,
+    create_setting, Expanded, GroupFile, Kind, Layer, NodeError, NodeFragment, NodeResult, Op, Output, OutputFormat, PaintKind,
+    Pipeline, Session, Value,
     run_pipeline,
 };
 
@@ -33,6 +34,8 @@ const OVERLAY_COLOR: [u8; 4] = [255, 0, 255, 120];
 const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
 const WARNING_COLOR: Color32 = Color32::from_rgb(230, 180, 80);
 
+const GROUP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
+const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut =
@@ -65,6 +68,8 @@ struct BatchJob {
 /// What an undo step restores
 enum UndoStep {
     Pipeline(Box<Pipeline>),
+    /// A group file as edited, by absolute path
+    Group { path: PathBuf, group: Box<GroupFile> },
     /// A painted layer before a stroke, by absolute path
     Layer { path: PathBuf, layer: Layer },
 }
@@ -97,9 +102,21 @@ pub struct Document {
     pipeline: Option<Pipeline>,
     /// The pipeline as the file holds it
     saved: Option<Pipeline>,
-    /// Nodes in evaluation order while the structure is valid, file order
-    /// otherwise
+    /// Nodes of the expanded pipeline in evaluation order while the
+    /// structure is valid
     order: Vec<String>,
+    /// The pipeline with its groups expanded, as evaluated
+    expansion: Option<Expanded>,
+    /// Group files the expansion read, with their stamps
+    group_stamps: Vec<(PathBuf, Option<FileStamp>)>,
+    /// Group files opened for editing, by absolute path: as edited and as
+    /// in the file
+    groups: HashMap<PathBuf, (GroupFile, GroupFile)>,
+    /// Group nodes entered, outermost first, with their group files
+    entered: Vec<(String, PathBuf)>,
+    /// The innermost entered group as a pipeline, which the views show
+    /// instead of the pipeline
+    group_view: Option<Pipeline>,
     /// Problems that stop evaluation; the last results stay on screen
     problems: Vec<String>,
     evaluation_problem: Option<String>,
@@ -117,7 +134,10 @@ pub struct Document {
     initial_params: HashMap<String, String>,
     session: Session,
     textures: HashMap<String, Textures>,
+    /// The node the inspector shows, the one clicked last
     selected: Option<String>,
+    /// Other selected nodes, which move, copy and delete with it
+    also_selected: Vec<String>,
     /// Shown in the previews instead of the selected node, so one node can
     /// be watched while others are edited
     pinned: Option<String>,
@@ -131,7 +151,8 @@ pub struct Document {
     pane_view: ViewState,
     pane_view_node: Option<String>,
     /// Pixel under the pointer in the preview, from the previous frame
-    hovered: Option<(usize, usize)>,
+    /// The pixel under the pointer, and the node whose result it is in
+    hovered: Option<(String, usize, usize)>,
     last_poll: Option<Instant>,
     title: String,
     /// Result of the last Run: a summary or a problem
@@ -156,6 +177,11 @@ impl Document {
             pipeline: None,
             saved: None,
             order: vec![],
+            expansion: None,
+            group_stamps: vec![],
+            groups: HashMap::new(),
+            entered: vec![],
+            group_view: None,
             problems: vec![],
             evaluation_problem: None,
             save_problem: None,
@@ -169,6 +195,7 @@ impl Document {
             session: Session::new(&base_dir),
             textures: HashMap::new(),
             selected: None,
+            also_selected: vec![],
             pinned: None,
             overlay: None,
             image_view: ViewState::default(),
@@ -187,13 +214,173 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.pipeline != self.saved || self.layers.values().any(|edited| edited.dirty)
+        self.pipeline != self.saved
+            || self.layers.values().any(|edited| edited.dirty)
+            || self.groups.values().any(|(edited, saved)| edited != saved)
     }
 
     fn get_stamp(&self) -> Option<(Option<SystemTime>, u64)> {
-        std::fs::metadata(&self.pipeline_path)
-            .ok()
-            .map(|metadata| (metadata.modified().ok(), metadata.len()))
+        get_file_stamp(&self.pipeline_path)
+    }
+
+    /// Full name of the innermost entered group node, empty outside groups
+    fn get_prefix(&self) -> String {
+        self.entered.iter().map(|(node, _)| node.as_str()).collect::<Vec<_>>().join("/")
+    }
+
+    /// Directory the paths of the nodes shown are relative to
+    fn get_level_dir(&self) -> PathBuf {
+        match self.entered.last() {
+            Some((_, path)) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            None => self.base_dir.clone(),
+        }
+    }
+
+    /// The node of the expanded pipeline that a node shown stands for: a
+    /// group node's first output, an Input node's connection
+    fn get_expanded_name(&self, node: &str) -> String {
+        let full = match self.entered.is_empty() {
+            true => node.to_string(),
+            false => format!("{}/{node}", self.get_prefix()),
+        };
+        match &self.expansion {
+            Some(expansion) => expansion.resolve(&full),
+            None => full,
+        }
+    }
+
+    fn get_result(&self, node: &str) -> Option<&NodeResult> {
+        self.session.get_result(&self.get_expanded_name(node))
+    }
+
+    /// A group file as edited, read from disk when not opened yet
+    fn get_group(&mut self, path: &Path) -> Result<&mut (GroupFile, GroupFile), String> {
+        if !self.groups.contains_key(path) {
+            let group = GroupFile::load(path)?;
+            self.groups.insert(path.to_path_buf(), (group.clone(), group));
+        }
+        Ok(self.groups.get_mut(path).expect("inserted above"))
+    }
+
+    /// Expands the groups with their edits, checks the structure, and
+    /// updates the group shown
+    fn update_expansion(&mut self) {
+        let Some(pipeline) = &mut self.pipeline else {
+            return;
+        };
+        let overrides: HashMap<PathBuf, GroupFile> =
+            self.groups.iter().map(|(path, (edited, _))| (path.clone(), edited.clone())).collect();
+        match pipeline.expand_groups_with(&self.base_dir, &overrides) {
+            Ok(expansion) => {
+                pipeline.set_group_shapes(&expansion.shapes, "");
+                // Every node is shown, not only those the outputs need
+                let nodes: Vec<String> = expansion.pipeline.nodes.keys().cloned().collect();
+                match expansion.pipeline.check_structure(&nodes) {
+                    Ok(structure) => {
+                        self.order = structure.order;
+                        self.problems.clear();
+                    }
+                    Err(problems) => {
+                        self.order = vec![];
+                        self.problems = problems;
+                    }
+                }
+                self.group_stamps = expansion.files.iter().map(|path| (path.clone(), get_file_stamp(path))).collect();
+                self.expansion = Some(expansion);
+            }
+            Err(problems) => {
+                self.order = vec![];
+                self.problems = problems;
+            }
+        }
+        self.update_group_view();
+        // Evaluate on the next frame instead of waiting
+        self.last_poll = None;
+    }
+
+    /// Rebuilds the pipeline view of the innermost entered group
+    fn update_group_view(&mut self) {
+        self.group_view = None;
+        let Some((_, path)) = self.entered.last().cloned() else {
+            return;
+        };
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let (palette, params) = (pipeline.palette.clone(), pipeline.params.clone());
+        let group = match self.get_group(&path) {
+            Ok((group, _)) => group.clone(),
+            Err(problem) => {
+                self.problems = vec![problem];
+                return;
+            }
+        };
+        let mut view = Pipeline {
+            palette,
+            params,
+            nodes: group.nodes,
+            outputs: group.outputs.into_iter().map(|output| (output, Output::Path(String::new()))).collect(),
+            layout: group.layout,
+            collapsed: group.collapsed,
+        };
+        if let Some(expansion) = &self.expansion {
+            view.set_group_shapes(&expansion.shapes, &self.get_prefix());
+        }
+        self.group_view = Some(view);
+    }
+
+    /// Keeps the selection, pin and overlay among the nodes shown
+    fn fix_selection(&mut self) {
+        let Some(view) = self.group_view.as_ref().or(self.pipeline.as_ref()) else {
+            return;
+        };
+        let exists = |node: &String| view.nodes.contains_key(node);
+        let selected = self.selected.clone().filter(exists);
+        let also: Vec<String> = self.also_selected.iter().filter(|node| exists(node)).cloned().collect();
+        let pinned = self.pinned.clone().filter(exists);
+        let overlay = self.overlay.clone().filter(exists);
+        let fallback = match self.entered.is_empty() {
+            true => view.outputs.keys().next().or(view.nodes.keys().last()).cloned(),
+            false => None,
+        };
+        self.selected = selected.or(fallback);
+        self.also_selected = also.into_iter().filter(|node| Some(node) != self.selected.as_ref()).collect();
+        self.pinned = pinned;
+        self.overlay = overlay;
+    }
+
+    /// Shows the nodes of a group node of the view, to edit its group file
+    fn enter_group(&mut self, node: &str) {
+        let Some(Op::Group { path, .. }) = self.group_view.as_ref().or(self.pipeline.as_ref()).and_then(|view| view.nodes.get(node)) else {
+            return;
+        };
+        let file = get_normalized(&self.get_level_dir().join(path));
+        if let Err(problem) = self.get_group(&file) {
+            self.save_problem = Some(problem);
+            return;
+        }
+        self.entered.push((node.to_string(), file));
+        self.select_only(None);
+        self.pinned = None;
+        self.overlay = None;
+        self.view = View::Graph;
+        self.graph.fit();
+        self.update_group_view();
+    }
+
+    /// Goes back out to `depth` entered groups, 0 being the pipeline,
+    /// selecting the group node left
+    fn leave_group(&mut self, depth: usize) {
+        if depth >= self.entered.len() {
+            return;
+        }
+        let left = self.entered[depth].0.clone();
+        self.entered.truncate(depth);
+        self.pinned = None;
+        self.overlay = None;
+        self.update_group_view();
+        self.select_only(Some(left));
+        self.graph.fit();
     }
 
     /// Reloads the pipeline file when it changed and re-evaluates; the
@@ -204,7 +391,37 @@ impl Document {
         }
         self.last_poll = Some(Instant::now());
         self.reload_if_changed();
+        self.reload_groups_if_changed();
         self.evaluate(ctx);
+    }
+
+    /// Reads group files changed by another program again; group files
+    /// with unsaved edits keep them
+    fn reload_groups_if_changed(&mut self) {
+        let changed: Vec<PathBuf> = self
+            .group_stamps
+            .iter()
+            .filter(|(path, stamp)| get_file_stamp(path) != *stamp)
+            .map(|(path, _)| path.clone())
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        for path in changed {
+            match self.groups.get(&path) {
+                Some((edited, saved)) if edited != saved => self.external_change = true,
+                _ => match GroupFile::load(&path) {
+                    Ok(group) if self.groups.contains_key(&path) => {
+                        self.groups.insert(path, (group.clone(), group));
+                    }
+                    _ => {
+                        self.groups.remove(&path);
+                    }
+                },
+            }
+        }
+        self.update_expansion();
+        self.fix_selection();
     }
 
     fn reload_if_changed(&mut self) {
@@ -246,18 +463,6 @@ impl Document {
 
     /// Makes `pipeline` the edited one and checks its structure
     fn set_pipeline(&mut self, pipeline: Pipeline) {
-        // Every node is shown, not only those the outputs need
-        let nodes: Vec<String> = pipeline.nodes.keys().cloned().collect();
-        match pipeline.check_structure(&nodes) {
-            Ok(structure) => {
-                self.order = structure.order;
-                self.problems.clear();
-            }
-            Err(problems) => {
-                self.order = nodes;
-                self.problems = problems;
-            }
-        }
         if !pipeline.params.contains_key(&self.batch_param) {
             // Usually the input; outputs then name files after it
             self.batch_param = pipeline
@@ -268,23 +473,22 @@ impl Document {
                 .cloned()
                 .unwrap_or_default();
         }
-        if !self.selected.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
-            self.selected = pipeline
-                .outputs
-                .keys()
-                .next()
-                .or(self.order.last())
-                .cloned();
-        }
-        if !self.pinned.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
-            self.pinned = None;
-        }
-        if !self.overlay.as_ref().is_some_and(|node| pipeline.nodes.contains_key(node)) {
-            self.overlay = None;
-        }
         self.pipeline = Some(pipeline);
-        // Evaluate on the next frame instead of waiting
-        self.last_poll = None;
+        // Entered groups the pipeline no longer has are left
+        let mut depth = 0;
+        let mut nodes = self.pipeline.as_ref().map(|pipeline| pipeline.nodes.clone()).unwrap_or_default();
+        while let Some((node, path)) = self.entered.get(depth) {
+            match nodes.get(node) {
+                Some(Op::Group { .. }) => {
+                    nodes = self.groups.get(path).map(|(group, _)| group.nodes.clone()).unwrap_or_default();
+                    depth += 1;
+                }
+                _ => break,
+            }
+        }
+        self.entered.truncate(depth);
+        self.update_expansion();
+        self.fix_selection();
     }
 
     /// Parameters with values, as the pipeline declares them. The batch
@@ -325,8 +529,11 @@ impl Document {
             self.evaluation_problem = Some("Choose the palette image and its ranges file above to start.".to_string());
             return;
         }
+        let Some(expansion) = &self.expansion else {
+            return;
+        };
         self.session.set_params(params);
-        match self.session.evaluate(pipeline, &self.order) {
+        match self.session.evaluate(&expansion.pipeline, &self.order) {
             Ok(recomputed) => {
                 self.evaluation_problem = None;
                 for node in recomputed {
@@ -343,6 +550,10 @@ impl Document {
     /// Changes the pipeline as one undo step; quick successive changes with
     /// the same `key` (a slider drag, moving a node) are merged
     fn apply_change(&mut self, key: &str, change: impl FnOnce(&mut Pipeline)) {
+        if let Some((_, path)) = self.entered.last().cloned() {
+            self.apply_group_change(key, &path, change);
+            return;
+        }
         let Some(current) = self.pipeline.clone() else {
             return;
         };
@@ -363,35 +574,93 @@ impl Document {
         self.set_pipeline(edited);
     }
 
+    /// `apply_change` for the entered group: the change is made to the
+    /// group's view and kept in its group file as edited
+    fn apply_group_change(&mut self, key: &str, path: &Path, change: impl FnOnce(&mut Pipeline)) {
+        let Some(current) = self.group_view.clone() else {
+            return;
+        };
+        let mut edited = current.clone();
+        change(&mut edited);
+        if edited == current {
+            return;
+        }
+        let Ok((group, _)) = self.get_group(path) else {
+            return;
+        };
+        let before = group.clone();
+        // Outputs keep their order; new ones go last
+        let mut outputs: Vec<String> =
+            before.outputs.iter().filter(|output| edited.outputs.contains_key(*output)).cloned().collect();
+        let added: Vec<String> = edited.outputs.keys().filter(|output| !outputs.contains(output)).cloned().collect();
+        outputs.extend(added);
+        *group = GroupFile {
+            nodes: edited.nodes,
+            outputs,
+            settings: before.settings.clone(),
+            layout: edited.layout,
+            collapsed: edited.collapsed,
+        };
+        let coalesce = self
+            .last_edit
+            .as_ref()
+            .is_some_and(|(last, time)| last == key && time.elapsed() < UNDO_COALESCE);
+        if !coalesce {
+            self.undo.push(UndoStep::Group {
+                path: path.to_path_buf(),
+                group: Box::new(before),
+            });
+        }
+        self.redo.clear();
+        self.last_edit = Some((key.to_string(), Instant::now()));
+        self.update_expansion();
+        self.fix_selection();
+    }
+
     fn apply_graph_action(&mut self, action: GraphAction) {
         match action {
-            GraphAction::Select(node) => self.selected = Some(node),
-            GraphAction::Open(node) => {
-                // Previewing another node ends a pin
-                if self.pinned.as_ref().is_some_and(|pinned| *pinned != node) {
-                    self.pinned = None;
+            GraphAction::Select(node) => self.select_only(Some(node)),
+            GraphAction::ToggleSelect(node) => self.toggle_selected(node),
+            GraphAction::SelectBox(nodes) => {
+                for node in nodes {
+                    if !self.get_selection().contains(&node) {
+                        self.toggle_selected(node);
+                    }
                 }
-                self.selected = Some(node);
+            }
+            GraphAction::ClearSelection => self.select_only(None),
+            GraphAction::Open(node) => {
+                // A pin stays, shown beside the node opened
+                self.select_only(Some(node));
                 self.view = View::Preview;
             }
             GraphAction::TogglePin(node) => self.toggle_pin(node),
-            GraphAction::Move { node, position } => {
-                self.apply_change(&format!("move {node}"), |pipeline| {
-                    pipeline.layout.insert(node, position);
+            GraphAction::ToggleCollapse(node) => self.toggle_collapse(&node),
+            GraphAction::Move(moves) => {
+                let key: Vec<&str> = moves.iter().map(|(node, _)| node.as_str()).collect();
+                self.apply_change(&format!("move {}", key.join(" ")), |pipeline| {
+                    for (node, position) in moves {
+                        pipeline.layout.insert(node, position);
+                    }
                 });
             }
             GraphAction::Connect {
                 node,
                 field,
                 source,
+                kind,
             } => self.apply_change("connect", |pipeline| {
                 if let Some(op) = pipeline.nodes.get_mut(&node) {
-                    op.set_input(field, &source);
+                    // A number overrides a setting, keeping its value
+                    match kind {
+                        Kind::Number => op.set_number_input(&field, &source),
+                        _ => op.set_input(&field, &source),
+                    };
                 }
             }),
             GraphAction::Disconnect { node, field } => self.apply_change("disconnect", |pipeline| {
                 if let Some(op) = pipeline.nodes.get_mut(&node) {
-                    op.remove_input(field);
+                    op.remove_input(&field);
                 }
             }),
             GraphAction::Add {
@@ -399,19 +668,17 @@ impl Document {
                 position,
             } => self.add_node(type_name, position),
             GraphAction::Duplicate(node) => {
-                let mut added = None;
-                self.apply_change("duplicate", |pipeline| {
-                    let Some(op) = pipeline.nodes.get(&node).cloned() else {
-                        return;
-                    };
-                    let (x, y) = pipeline.layout.get(&node).copied().unwrap_or_default();
-                    added = Some(pipeline.add_node(&node, op, (x + 30, y + 30)));
-                });
-                if added.is_some() {
-                    self.selected = added;
+                let nodes = self.get_acted_on(&node);
+                if let Some(fragment) = self.group_view.as_ref().or(self.pipeline.as_ref()).map(|pipeline| pipeline.create_fragment(&nodes)) {
+                    self.paste_fragment(&fragment, (30, 30));
                 }
             }
-            GraphAction::Delete(node) => self.delete_node(&node),
+            GraphAction::Delete(node) => {
+                let nodes = self.get_acted_on(&node);
+                self.delete_nodes(&nodes);
+            }
+            GraphAction::Enter(node) => self.enter_group(&node),
+            GraphAction::Ungroup(node) => self.ungroup_node(&node),
             GraphAction::ToggleOutput(node) => self.apply_change("output", |pipeline| {
                 if pipeline.outputs.shift_remove(&node).is_none() {
                     pipeline.outputs.insert(node.clone(), Output::Path(format!("{node}.png")));
@@ -430,12 +697,34 @@ impl Document {
                 ranges.get_range_ids().next().map(|range| ranges.get_range_name(range).to_string())
             })
             .unwrap_or_default();
-        let Some(op) = Op::create(type_name, "", "", &range) else {
+        let Some(mut op) = Op::create(type_name, "", "", &range) else {
             return;
+        };
+        match &mut op {
+            Op::Input { .. } if self.entered.is_empty() => {
+                self.save_problem = Some("Input nodes belong in groups: enter a group to add one".to_string());
+                return;
+            }
+            // A group node needs its file from the start
+            Op::Group { path, .. } => {
+                let dir = self.get_level_dir();
+                let Some(file) = rfd::FileDialog::new().set_directory(&dir).add_filter("group", &["ron"]).pick_file() else {
+                    return;
+                };
+                *path = get_relative_path_string(&file, &dir);
+            }
+            _ => (),
+        }
+        let base = match &op {
+            Op::Group { path, .. } => Path::new(path.as_str())
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(|| "group".to_string()),
+            _ => type_name.to_lowercase(),
         };
         let mut added = None;
         self.apply_change("add", |pipeline| {
-            let name = pipeline.add_node(&type_name.to_lowercase(), op, position);
+            let name = pipeline.add_node(&base, op, position);
             // A layer per texture when there is an input to name it after
             if let Some(Op::Paint { path, .. }) = pipeline.nodes.get_mut(&name) {
                 let params: Vec<String> = pipeline.params.keys().cloned().collect();
@@ -444,17 +733,196 @@ impl Document {
             }
             added = Some(name);
         });
-        self.selected = added;
+        self.select_only(added);
     }
 
-    fn delete_node(&mut self, node: &str) {
-        self.apply_change("delete", |pipeline| pipeline.remove_node(node));
-        if self.selected.as_deref() == Some(node) {
+    fn delete_nodes(&mut self, nodes: &[String]) {
+        self.apply_change("delete", |pipeline| {
+            for node in nodes {
+                pipeline.remove_node(node);
+            }
+        });
+        if self.selected.as_ref().is_some_and(|selected| nodes.contains(selected)) {
             self.selected = None;
         }
-        if self.pinned.as_deref() == Some(node) {
+        self.also_selected.retain(|node| !nodes.contains(node));
+        if self.pinned.as_ref().is_some_and(|pinned| nodes.contains(pinned)) {
             self.pinned = None;
         }
+    }
+
+    /// Replaces a group node of the view by copies of its group's nodes
+    fn ungroup_node(&mut self, node: &str) {
+        let Some(Op::Group { path, .. }) = self.group_view.as_ref().or(self.pipeline.as_ref()).and_then(|view| view.nodes.get(node)) else {
+            return;
+        };
+        let dir = self.get_level_dir();
+        let file = get_normalized(&dir.join(path));
+        let group = match self.get_group(&file) {
+            Ok((group, _)) => group.clone(),
+            Err(problem) => {
+                self.save_problem = Some(problem);
+                return;
+            }
+        };
+        let mut result = Ok(vec![]);
+        self.apply_change("ungroup", |pipeline| result = pipeline.ungroup(node, &group, &dir, &file));
+        match result {
+            Ok(added) => {
+                let mut added = added.into_iter();
+                self.select_only(added.next());
+                self.also_selected.extend(added);
+            }
+            Err(problem) => self.save_problem = Some(problem),
+        }
+    }
+
+    /// Moves the selected nodes into a new group file, chosen in a dialog,
+    /// with a group node in their place
+    fn group_selection(&mut self) {
+        let nodes = self.get_selection();
+        if nodes.is_empty() {
+            return;
+        }
+        let dir = self.get_level_dir();
+        let suggested = dir.join("groups");
+        let Some(file) = rfd::FileDialog::new()
+            .set_directory(if suggested.is_dir() { &suggested } else { &dir })
+            .set_file_name("group.ron")
+            .add_filter("group", &["ron"])
+            .save_file()
+        else {
+            return;
+        };
+        let file = get_normalized(&std::path::absolute(&file).unwrap_or(file));
+        let name = file
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().replace('/', "_"))
+            .unwrap_or_else(|| "group".to_string());
+        let Some(mut edited) = self.group_view.as_ref().or(self.pipeline.as_ref()).cloned() else {
+            return;
+        };
+        let (instance, group) = match edited.create_group(&nodes, &name, &dir, &file) {
+            Ok(created) => created,
+            Err(problem) => {
+                self.save_problem = Some(problem);
+                return;
+            }
+        };
+        // The group file is written at once, so the group node can read it
+        let written = group.create_text().and_then(|text| {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::fs::write(&file, text).map_err(|error| format!("cannot write {}: {error}", file.display()))
+        });
+        if let Err(problem) = written {
+            self.save_problem = Some(problem);
+            return;
+        }
+        self.groups.insert(file, (group.clone(), group));
+        self.apply_change("group", |pipeline| *pipeline = edited);
+        self.select_only(Some(instance));
+    }
+
+    /// Every selected node, the one the inspector shows first
+    fn get_selection(&self) -> Vec<String> {
+        self.selected.iter().chain(&self.also_selected).cloned().collect()
+    }
+
+    /// The selection when `node` is in it, otherwise `node` alone, as a
+    /// node's context menu acts on them
+    fn get_acted_on(&self, node: &str) -> Vec<String> {
+        let selection = self.get_selection();
+        match selection.iter().any(|selected| selected == node) {
+            true => selection,
+            false => vec![node.to_string()],
+        }
+    }
+
+    fn select_only(&mut self, node: Option<String>) {
+        self.selected = node;
+        self.also_selected.clear();
+    }
+
+    /// Adds a node to the selection, showing it in the inspector, or takes
+    /// it out
+    fn toggle_selected(&mut self, node: String) {
+        if self.selected.as_ref() == Some(&node) {
+            self.selected = self.also_selected.pop();
+        } else if let Some(position) = self.also_selected.iter().position(|other| *other == node) {
+            self.also_selected.remove(position);
+        } else {
+            if let Some(previous) = self.selected.take() {
+                self.also_selected.push(previous);
+            }
+            self.selected = Some(node);
+        }
+    }
+
+    /// The selected nodes as clipboard text
+    fn copy_selection(&self, ctx: &egui::Context) {
+        let (Some(pipeline), false) = (self.group_view.as_ref().or(self.pipeline.as_ref()), self.get_selection().is_empty()) else {
+            return;
+        };
+        if let Ok(text) = pipeline.create_fragment(&self.get_selection()).create_text() {
+            ctx.copy_text(text);
+        }
+    }
+
+    /// Adds copied nodes, moved by `offset`, and selects them
+    fn paste_fragment(&mut self, fragment: &NodeFragment, offset: (i32, i32)) {
+        let mut added = vec![];
+        self.apply_change("paste", |pipeline| added = pipeline.paste_fragment(fragment, offset));
+        let mut added = added.into_iter();
+        self.select_only(added.next());
+        self.also_selected.extend(added);
+    }
+
+    /// Pastes clipboard text holding copied nodes: at the pointer when it
+    /// is over the graph, otherwise beside the originals
+    fn paste_text(&mut self, text: &str) {
+        let Some(fragment) = NodeFragment::parse(text) else {
+            return;
+        };
+        let corner = fragment.layout.values().copied().reduce(|(x, y), (other_x, other_y)| (x.min(other_x), y.min(other_y)));
+        let offset = match (self.graph.get_pointer(), corner) {
+            (Some((x, y)), Some((left, top))) => (x - left, y - top),
+            _ => (30, 30),
+        };
+        self.paste_fragment(&fragment, offset);
+    }
+
+    fn toggle_collapse(&mut self, node: &str) {
+        self.apply_change(&format!("collapse {node}"), |pipeline| {
+            let collapsed = pipeline.is_collapsed(node);
+            pipeline.set_collapsed(node, !collapsed);
+        });
+    }
+
+    /// Collapses the selected nodes, or expands them when all are
+    /// collapsed
+    fn collapse_selection(&mut self) {
+        let nodes = self.get_selection();
+        let Some(pipeline) = self.group_view.as_ref().or(self.pipeline.as_ref()) else {
+            return;
+        };
+        let collapse = nodes.iter().any(|node| !pipeline.is_collapsed(node));
+        self.apply_change("collapse selection", |pipeline| {
+            for node in &nodes {
+                pipeline.set_collapsed(node, collapse);
+            }
+        });
+    }
+
+    /// Collapses every node, or expands every node
+    fn set_all_collapsed(&mut self, collapsed: bool) {
+        self.apply_change("collapse all", |pipeline| {
+            let nodes: Vec<String> = pipeline.nodes.keys().cloned().collect();
+            for node in nodes {
+                pipeline.set_collapsed(&node, collapsed);
+            }
+        });
     }
 
     fn toggle_pin(&mut self, node: String) {
@@ -464,9 +932,21 @@ impl Document {
         };
     }
 
-    /// The node the previews show: the pinned one, otherwise the selected
+    /// The node the pane beside the graph shows: the pinned one,
+    /// otherwise the selected
     fn get_shown_node(&self) -> Option<String> {
         self.pinned.clone().or_else(|| self.selected.clone())
+    }
+
+    /// The node the Preview view shows, painting it if it paints: the
+    /// selected one, otherwise the pinned
+    fn get_previewed_node(&self) -> Option<String> {
+        self.selected.clone().or_else(|| self.pinned.clone())
+    }
+
+    /// The pinned node, when the Preview view shows another beside it
+    fn get_pinned_beside(&self) -> Option<String> {
+        self.pinned.clone().filter(|pinned| self.get_previewed_node().as_ref() != Some(pinned))
     }
 
     fn rename_node(&mut self, old: &str, new: &str) {
@@ -475,7 +955,23 @@ impl Document {
         match result {
             Ok(()) => {
                 self.rename_problem = None;
+                // Settings the entered group exposes follow the node
+                if let Some((_, path)) = self.entered.last().cloned()
+                    && let Some((group, _)) = self.groups.get_mut(&path)
+                {
+                    for (target, _) in group.settings.values_mut() {
+                        if target == old {
+                            *target = new.to_string();
+                        }
+                    }
+                    self.update_expansion();
+                }
                 self.selected = Some(new.to_string());
+                for node in &mut self.also_selected {
+                    if node == old {
+                        *node = new.to_string();
+                    }
+                }
                 if self.overlay.as_deref() == Some(old) {
                     self.overlay = Some(new.to_string());
                 }
@@ -511,6 +1007,16 @@ impl Document {
                 let current = self.pipeline.take();
                 self.set_pipeline(*pipeline);
                 current.map(|current| UndoStep::Pipeline(Box::new(current)))
+            }
+            UndoStep::Group { path, group } => {
+                let entry = self.get_group(&path).ok()?;
+                let current = std::mem::replace(&mut entry.0, *group);
+                self.update_expansion();
+                self.fix_selection();
+                Some(UndoStep::Group {
+                    path,
+                    group: Box::new(current),
+                })
             }
             UndoStep::Layer { path, layer } => {
                 // After saving, the current layer is in its file
@@ -563,8 +1069,25 @@ impl Document {
                 .filter(|(path, edited)| edited.dirty && !(edited.layer.is_empty() && !path.exists()))
                 .try_for_each(|(path, edited)| edited.layer.save(path))
         });
+        // Group files with edits
+        let result = result.and_then(|()| {
+            self.groups
+                .iter()
+                .filter(|(_, (edited, saved))| edited != saved)
+                .try_for_each(|(path, (edited, _))| {
+                    edited.create_text().and_then(|text| {
+                        std::fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+                    })
+                })
+        });
         match result {
             Ok(()) => {
+                for (path, (edited, saved)) in &mut self.groups {
+                    *saved = edited.clone();
+                    if let Some(stamp) = self.group_stamps.iter_mut().find(|(stamped, _)| stamped == path) {
+                        stamp.1 = get_file_stamp(path);
+                    }
+                }
                 // Saved layers are read from their files again, so edits in
                 // other programs show
                 for path in self.layers.keys() {
@@ -590,14 +1113,14 @@ impl Document {
     }
 
     fn write_outputs(&self) -> Result<String, String> {
-        let pipeline = self.pipeline.as_ref().ok_or("no pipeline is loaded")?;
+        let pipeline = &self.expansion.as_ref().ok_or("the pipeline has problems")?.pipeline;
         if pipeline.outputs.is_empty() {
             return Err("the pipeline has no outputs".to_string());
         }
         let mut problems = self.problems.clone();
         problems.extend(pipeline.check_params(&self.get_params(), true));
         for node in pipeline.outputs.keys() {
-            match self.session.get_result(node) {
+            match self.get_result(node) {
                 Some(Ok(_)) => (),
                 Some(Err(error)) => problems.push(format!("output \"{node}\": {error}")),
                 None => problems.push(format!("output \"{node}\" was not evaluated")),
@@ -660,7 +1183,7 @@ impl Document {
     fn prepare_batch(
         &self,
     ) -> Result<(Pipeline, recolor::pipeline::Structure, Vec<PathBuf>, HashMap<String, String>), String> {
-        let pipeline = self.pipeline.clone().ok_or("no pipeline is loaded")?;
+        let pipeline = self.expansion.as_ref().ok_or("the pipeline has problems")?.pipeline.clone();
         if pipeline.outputs.is_empty() {
             return Err("the pipeline has no outputs".to_string());
         }
@@ -711,17 +1234,45 @@ impl Document {
                 }
             }
         }
-        if self.view == View::Graph
-            && ctx.input(|input| input.key_pressed(Key::Delete))
-            && let Some(node) = self.selected.clone()
-        {
-            self.delete_node(&node);
+        let plain = ctx.input(|input| !input.modifiers.command && !input.modifiers.alt);
+        if self.view == View::Graph && ctx.input(|input| input.key_pressed(Key::Delete)) {
+            self.delete_nodes(&self.get_selection());
+        }
+        if self.view == View::Graph {
+            if ctx.input_mut(|input| input.consume_shortcut(&GROUP)) {
+                self.group_selection();
+            }
+            if ctx.input_mut(|input| input.consume_shortcut(&SELECT_ALL))
+                && let Some(pipeline) = self.group_view.as_ref().or(self.pipeline.as_ref())
+            {
+                let mut nodes = pipeline.nodes.keys().cloned();
+                let first = self.selected.clone().or_else(|| nodes.next());
+                self.also_selected = nodes.filter(|node| Some(node) != first.as_ref()).collect();
+                self.selected = first;
+            }
+            // Ctrl+C, Ctrl+X and Ctrl+V, through the system clipboard
+            let events = ctx.input(|input| input.events.clone());
+            for event in events {
+                match event {
+                    egui::Event::Copy => self.copy_selection(ctx),
+                    egui::Event::Cut => {
+                        self.copy_selection(ctx);
+                        self.delete_nodes(&self.get_selection());
+                    }
+                    egui::Event::Paste(text) => self.paste_text(&text),
+                    _ => (),
+                }
+            }
         }
         if self.view == View::Graph
+            && plain
             && ctx.input(|input| input.key_pressed(Key::P))
             && let Some(node) = self.selected.clone()
         {
             self.toggle_pin(node);
+        }
+        if self.view == View::Graph && plain && ctx.input(|input| input.key_pressed(Key::C)) {
+            self.collapse_selection();
         }
     }
 
@@ -782,6 +1333,11 @@ impl Document {
                     width: size[0],
                     height: size[1],
                 }
+            }
+            // Numbers are shown as text
+            Value::Number(_) => {
+                self.textures.remove(node);
+                return;
             }
         };
         self.textures.insert(node.to_string(), textures);
@@ -1026,12 +1582,12 @@ impl Document {
     }
 
     fn show_nodes(&mut self, ui: &mut egui::Ui) {
-        let Some(pipeline) = &self.pipeline else {
+        let Some(pipeline) = self.group_view.as_ref().or(self.pipeline.as_ref()) else {
             return;
         };
         let mut clicked = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for node in &self.order {
+            for node in pipeline.nodes.keys() {
                 let selected = self.selected.as_ref() == Some(node);
                 let fill = match selected {
                     true => ui.visuals().selection.bg_fill,
@@ -1064,13 +1620,13 @@ impl Document {
         if let Some(node) = clicked
             && self.selected.as_ref() != Some(&node)
         {
-            self.selected = Some(node);
+            self.select_only(Some(node));
         }
     }
 
     fn show_thumbnail(&self, ui: &mut egui::Ui, node: &str) {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(THUMBNAIL_SIZE), Sense::hover());
-        let Some(textures) = self.textures.get(node) else {
+        let Some(textures) = self.textures.get(&self.get_expanded_name(node)) else {
             ui.painter().rect_filled(rect, 2f32, Color32::from_gray(40));
             return;
         };
@@ -1082,11 +1638,12 @@ impl Document {
     }
 
     fn show_status(&self, ui: &mut egui::Ui, node: &str, pipeline: &Pipeline) {
-        match self.session.get_result(node) {
+        match self.get_result(node) {
             Some(Ok(value)) => {
                 let text = match value.as_ref() {
                     Value::Image(image) => format!("{}×{} image", image.get_width(), image.get_height()),
                     Value::Mask(mask) => format!("{}×{} mask", mask.get_width(), mask.get_height()),
+                    Value::Number(number) => format!("= {}", format_number(*number)),
                 };
                 ui.weak(text);
             }
@@ -1109,8 +1666,7 @@ impl Document {
     }
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
-        self.hovered = None;
-        let Some(node) = self.get_shown_node() else {
+        let Some(node) = self.get_previewed_node() else {
             ui.weak("no node selected");
             return;
         };
@@ -1118,7 +1674,7 @@ impl Document {
             self.image_view.request_fit();
             self.image_view_node = Some(node.clone());
         }
-        match self.session.get_result(&node) {
+        match self.get_result(&node) {
             Some(Err(error @ NodeError::MissingParam { .. })) => {
                 ui.weak(format!("{node}: {error}. Set it in the header, or choose a batch folder to preview its first file."));
                 return;
@@ -1133,26 +1689,34 @@ impl Document {
             }
             _ => (),
         }
-        if let Some(Op::Paint { .. }) = self.pipeline.as_ref().and_then(|pipeline| pipeline.nodes.get(&node)) {
+        if let Some(Op::Paint { .. }) = self.group_view.as_ref().or(self.pipeline.as_ref()).and_then(|pipeline| pipeline.nodes.get(&node)) {
             self.show_paint_canvas(ui, &node);
             return;
         }
-        let Some(textures) = self.textures.get(&node) else {
+        if let Some(Ok(value)) = self.get_result(&node)
+            && let Value::Number(number) = value.as_ref()
+        {
+            ui.heading(format!("{node} = {}", format_number(*number)));
+            return;
+        }
+        let Some(textures) = self.textures.get(&self.get_expanded_name(&node)) else {
             ui.weak("no result yet");
             return;
         };
         let (width, height) = (textures.width, textures.height);
         self.show_preview_toolbar(ui, &node, width, height);
 
-        let textures = &self.textures[&node];
-        let overlay = self
-            .overlay
+        let textures = self.textures.get(&self.get_expanded_name(&node)).expect("checked above");
+        let overlay_name = self.overlay.as_ref().map(|mask| self.get_expanded_name(mask));
+        let overlay = overlay_name
             .as_ref()
             .and_then(|mask| self.textures.get(mask))
             .filter(|mask| mask.width == width && mask.height == height)
             .and_then(|mask| mask.overlay.as_ref());
         let shown: Vec<&TextureHandle> = std::iter::once(&textures.view).chain(overlay).collect();
-        self.hovered = show_view(ui, &mut self.image_view, width, height, &shown, false, |_, _, _, _| ());
+        if let Some((x, y)) = show_view(ui, &mut self.image_view, width, height, &shown, false, |_, _, _, _| ()) {
+            self.hovered = Some((node, x, y));
+        }
     }
 
 
@@ -1172,11 +1736,10 @@ impl Document {
         }
     }
 
-    /// The preview beside the graph: the shown node's result, without
-    /// painting
-    fn show_pane(&mut self, ui: &mut egui::Ui) {
-        self.hovered = None;
-        let Some(node) = self.get_shown_node() else {
+    /// The preview beside the graph, or beside the Preview view for the
+    /// pinned node: `node`'s result, without painting
+    fn show_pane(&mut self, ui: &mut egui::Ui, node: Option<String>) {
+        let Some(node) = node else {
             ui.weak("no node selected");
             return;
         };
@@ -1189,7 +1752,7 @@ impl Document {
             self.show_pin_button(ui, &node);
             self.pane_view.show_controls(ui);
         });
-        match self.session.get_result(&node) {
+        match self.get_result(&node) {
             Some(Err(error @ NodeError::Failed(_))) => {
                 ui.colored_label(ERROR_COLOR, error.to_string());
                 return;
@@ -1200,19 +1763,31 @@ impl Document {
             }
             _ => (),
         }
-        let Some(textures) = self.textures.get(&node) else {
+        if let Some(Ok(value)) = self.get_result(&node)
+            && let Value::Number(number) = value.as_ref()
+        {
+            ui.heading(format!("{node} = {}", format_number(*number)));
+            return;
+        }
+        let Some(textures) = self.textures.get(&self.get_expanded_name(&node)) else {
             ui.weak("no result yet");
             return;
         };
         let (width, height) = (textures.width, textures.height);
-        self.hovered = show_view(ui, &mut self.pane_view, width, height, &[&textures.view], false, |_, _, _, _| ());
+        if let Some((x, y)) = show_view(ui, &mut self.pane_view, width, height, &[&textures.view], false, |_, _, _, _| ()) {
+            self.hovered = Some((node, x, y));
+        }
     }
 
     /// The preview of a Paint node: a canvas painting its layer
     fn show_paint_canvas(&mut self, ui: &mut egui::Ui, node: &str) {
         let Some(Op::Paint {
             path, kind, reference, ..
-        }) = self.pipeline.as_ref().and_then(|pipeline| pipeline.nodes.get(node)).cloned()
+        }) = self
+            .expansion
+            .as_ref()
+            .and_then(|expansion| expansion.pipeline.nodes.get(&self.get_expanded_name(node)))
+            .cloned()
         else {
             return;
         };
@@ -1227,7 +1802,7 @@ impl Document {
                 return;
             }
         };
-        let Some(textures) = self.textures.get(node) else {
+        let Some(textures) = self.textures.get(&self.get_expanded_name(node)) else {
             ui.weak("no result yet");
             return;
         };
@@ -1236,8 +1811,16 @@ impl Document {
 
         let same_size = |other: &&Textures| other.width == width && other.height == height;
         let reference = reference.filter(|reference| !reference.is_empty());
-        let viewed = self.paint.view.clone().filter(|view| self.textures.get(view).is_some_and(|other| same_size(&other)));
-        let textures = &self.textures[node];
+        // The Paint node comes from the expanded pipeline, so its reference
+        // is already an expanded name; the others are names shown
+        let viewed = self
+            .paint
+            .view
+            .clone()
+            .map(|view| self.get_expanded_name(&view))
+            .filter(|view| self.textures.get(view).is_some_and(|other| same_size(&other)));
+        let own = self.get_expanded_name(node);
+        let textures = self.textures.get(&own).expect("checked above");
         let layer_texture = match kind {
             PaintKind::Image => Some(&textures.view),
             PaintKind::Mask => textures.overlay.as_ref(),
@@ -1255,7 +1838,7 @@ impl Document {
         };
         // The picker takes what is shown: the viewed result, the reference,
         // or the layer
-        let source = viewed.clone().or(reference.clone()).unwrap_or(node.to_string());
+        let source = viewed.clone().or(reference.clone()).unwrap_or(own.clone());
         let session = &self.session;
         let pick = |x: usize, y: usize| -> Option<u8> {
             match session.get_result(&source) {
@@ -1264,14 +1847,14 @@ impl Document {
                         let pixel = image.get_pixels().get(y * image.get_width() + x)?;
                         (pixel.get_alpha() > 0f32).then(|| pixel.get_index().get_position() as u8)
                     }
-                    Value::Mask(_) => None,
+                    _ => None,
                 },
                 _ => None,
             }
         };
         // Fills spread over pixels of one range in what is shown; on the
         // layer alone, over pixels of one value
-        let by_range = source != node;
+        let by_range = source != own;
         let region = |x: usize, y: usize| -> u64 {
             match session.get_result(&source) {
                 Some(Ok(value)) => match value.as_ref() {
@@ -1287,6 +1870,7 @@ impl Document {
                         _ => u64::MAX,
                     },
                     Value::Mask(mask) => mask.get_values().get(y * mask.get_width() + x).copied().unwrap_or_default() as u64,
+                    Value::Number(_) => u64::MAX,
                 },
                 _ => u64::MAX,
             }
@@ -1303,7 +1887,9 @@ impl Document {
             region: &region,
         };
         let (actions, hovered) = paint::show_canvas(ui, &mut self.paint, &mut self.image_view, &canvas);
-        self.hovered = hovered;
+        if let Some((x, y)) = hovered {
+            self.hovered = Some((node.to_string(), x, y));
+        }
         for action in actions {
             match action {
                 PaintAction::Begin => {
@@ -1347,7 +1933,7 @@ impl Document {
             .iter()
             .filter(|other| other.as_str() != node)
             .filter(|other| {
-                self.textures.get(*other).is_some_and(|textures| {
+                self.textures.get(&self.get_expanded_name(other)).is_some_and(|textures| {
                     textures.overlay.is_none() && textures.width == width && textures.height == height
                 })
             })
@@ -1416,7 +2002,7 @@ impl Document {
 
     fn show_preview_toolbar(&mut self, ui: &mut egui::Ui, node: &str, width: usize, height: usize) {
         let is_image = matches!(
-            self.session.get_result(node),
+            self.get_result(node),
             Some(Ok(value)) if matches!(value.as_ref(), Value::Image(_))
         );
         // Masks of the same size can be drawn over an image
@@ -1456,7 +2042,7 @@ impl Document {
     }
 
     fn show_inspector(&mut self, ui: &mut egui::Ui) {
-        let (Some(pipeline), Some(node)) = (&self.pipeline, self.selected.clone()) else {
+        let (Some(pipeline), Some(node)) = (self.group_view.as_ref().or(self.pipeline.as_ref()), self.selected.clone()) else {
             return;
         };
         let Some(op) = pipeline.nodes.get(&node) else {
@@ -1477,7 +2063,7 @@ impl Document {
             self.rename_node(&node, &name);
             return;
         }
-        let Some(pipeline) = &self.pipeline else {
+        let Some(pipeline) = self.group_view.as_ref().or(self.pipeline.as_ref()) else {
             return;
         };
         let Some(op) = pipeline.nodes.get(&node) else {
@@ -1492,9 +2078,11 @@ impl Document {
                 .collect()
         };
         let palette = self.session.get_palette();
+        let level_dir = self.get_level_dir();
         let choices = Choices {
             images: other_nodes(Kind::Image),
             masks: other_nodes(Kind::Mask),
+            numbers: other_nodes(Kind::Number),
             ranges: palette
                 .map(|palette| {
                     let ranges = palette.get_range_set();
@@ -1505,9 +2093,10 @@ impl Document {
                 })
                 .unwrap_or_default(),
             colors: palette.map(|palette| palette.get_rgba8_colors()).unwrap_or_default(),
-            base_dir: &self.base_dir,
+            base_dir: &level_dir,
             params: pipeline.params.keys().cloned().collect(),
         };
+        let current = op.clone();
         let mut edited = op.clone();
         // Ids of the form's widgets depend on the node, so state such as a
         // half-typed path does not move to another node
@@ -1520,20 +2109,248 @@ impl Document {
         ui.separator();
         self.show_output_settings(ui, &node);
         ui.separator();
-        // The pixel under the pointer, of whichever node the preview shows
-        if let Some(shown) = self.get_shown_node() {
-            if shown != node {
-                ui.weak(format!("in {shown}:"));
+        match &current {
+            Op::Group { .. } => {
+                self.show_group_settings(ui, &node, &current);
+                ui.separator();
             }
-            self.show_pixel(ui, &shown);
+            Op::Input { .. } => (),
+            _ if !self.entered.is_empty() => {
+                self.show_exposed_settings(ui, &node, &current);
+                ui.separator();
+            }
+            _ => (),
         }
+        // The pixel under the pointer, of whichever node it is over
+        match self.hovered.clone() {
+            Some((shown, x, y)) => {
+                if shown != node {
+                    ui.weak(format!("in {shown}:"));
+                }
+                self.show_pixel(ui, &shown, x, y);
+            }
+            None => {
+                ui.weak("point at a pixel to inspect it");
+            }
+        }
+    }
+
+    /// A group node's buttons, and the settings its group exposes, each
+    /// edited as in the node it sets
+    fn show_group_settings(&mut self, ui: &mut egui::Ui, node: &str, op: &Op) {
+        let Op::Group { path, settings, shape, .. } = op else {
+            return;
+        };
+        let mut enter = false;
+        let mut ungroup = false;
+        ui.horizontal(|ui| {
+            enter = ui.button("Edit group").on_hover_text("show and edit its nodes (double-click it)").clicked();
+            ungroup = ui.button("Ungroup").on_hover_text("put copies of its nodes in its place").clicked();
+        });
+        if enter {
+            self.enter_group(node);
+            return;
+        }
+        if ungroup {
+            self.ungroup_node(node);
+            return;
+        }
+        let Some(shape) = shape.0.clone() else {
+            ui.weak("the group file could not be read");
+            return;
+        };
+        if shape.settings.is_empty() {
+            ui.weak("the group exposes no settings; edit the group to expose some");
+            return;
+        }
+        let level_dir = self.get_level_dir();
+        let file = get_normalized(&level_dir.join(path));
+        let group = match self.get_group(&file) {
+            Ok((group, _)) => group.clone(),
+            Err(problem) => {
+                ui.colored_label(ERROR_COLOR, problem);
+                return;
+            }
+        };
+        let palette = self.session.get_palette();
+        let choices = Choices {
+            images: vec![],
+            masks: vec![],
+            numbers: vec![],
+            ranges: palette
+                .map(|palette| {
+                    let ranges = palette.get_range_set();
+                    ranges.get_range_ids().map(|range| ranges.get_range_name(range).to_string()).collect()
+                })
+                .unwrap_or_default(),
+            colors: palette.map(|palette| palette.get_rgba8_colors()).unwrap_or_default(),
+            base_dir: &level_dir,
+            params: vec![],
+        };
+        ui.strong("Settings");
+        let mut changes: Vec<(String, Option<String>)> = vec![];
+        for (name, target, field) in &shape.settings {
+            let Some(inner) = group.nodes.get(target) else {
+                continue;
+            };
+            let value = settings.get(name).map(|value| value.0.clone());
+            let effective = value
+                .as_ref()
+                .and_then(|value| inner.apply_setting(field, value).ok())
+                .unwrap_or_else(|| inner.clone());
+            ui.push_id(("group setting", name), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    ui.weak(format!("{target} · {field}"));
+                    if value.is_some()
+                        && ui.small_button("reset").on_hover_text("use the group file's value").clicked()
+                    {
+                        changes.push((name.clone(), None));
+                    }
+                });
+                let mut edited = effective.clone();
+                let (changed, shown) = editor::edit_op_rows(ui, &mut edited, &choices, Some(field));
+                if shown == 0 {
+                    // Fields without a form row of their own: as RON
+                    let mut text = value.clone().or_else(|| effective.get_setting(field)).unwrap_or_default();
+                    if editor::edit_path(ui, "value", &mut text) && inner.apply_setting(field, &text).is_ok() {
+                        changes.push((name.clone(), Some(text)));
+                    }
+                } else if changed && edited != effective {
+                    changes.push((name.clone(), get_setting_text(inner, &edited, field)));
+                }
+            });
+        }
+        if changes.is_empty() {
+            return;
+        }
+        self.apply_change(&format!("group settings {node}"), |pipeline| {
+            if let Some(Op::Group { settings, .. }) = pipeline.nodes.get_mut(node) {
+                for (name, value) in changes {
+                    match value {
+                        Some(value) => {
+                            settings.insert(name, create_setting(&value));
+                        }
+                        None => {
+                            settings.shift_remove(&name);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// In a group: which settings of the node the group exposes, to add
+    /// and remove them
+    fn show_exposed_settings(&mut self, ui: &mut egui::Ui, node: &str, op: &Op) {
+        let Some((_, path)) = self.entered.last().cloned() else {
+            return;
+        };
+        let Some((group, _)) = self.groups.get(&path) else {
+            return;
+        };
+        let exposed: Vec<(String, String)> = group
+            .settings
+            .iter()
+            .filter(|(_, (target, _))| target == node)
+            .map(|(name, (_, field))| (name.clone(), field.clone()))
+            .collect();
+        let taken: Vec<String> = group.settings.keys().cloned().collect();
+        ui.strong("Group settings");
+        let mut removed = None;
+        for (name, field) in &exposed {
+            ui.horizontal(|ui| {
+                if ui.small_button("✕").on_hover_text("stop exposing it").clicked() {
+                    removed = Some(name.clone());
+                }
+                ui.label(name);
+                ui.weak(format!("sets {field}"));
+            });
+        }
+        let fields: Vec<String> = op
+            .get_setting_names()
+            .into_iter()
+            .filter(|field| !exposed.iter().any(|(_, exposed)| exposed == field))
+            .collect();
+        let choice_id = ui.make_persistent_id(("expose", node));
+        let mut chosen = ui
+            .data(|data| data.get_temp::<String>(choice_id))
+            .filter(|chosen| fields.contains(chosen))
+            .or_else(|| fields.first().cloned());
+        let mut added = None;
+        if let Some(field) = &mut chosen {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("expose field", node))
+                    .selected_text(field.as_str())
+                    .show_ui(ui, |ui| {
+                        for option in &fields {
+                            ui.selectable_value(field, option.clone(), option);
+                        }
+                    });
+                if ui
+                    .button("Expose")
+                    .on_hover_text("let each node using the group set this field")
+                    .clicked()
+                {
+                    let base = field.clone();
+                    let name = match taken.contains(&base) {
+                        false => base,
+                        true => (2..).map(|number| format!("{base}_{number}")).find(|name| !taken.contains(name)).unwrap_or_default(),
+                    };
+                    added = Some((name, field.clone()));
+                }
+            });
+            ui.data_mut(|data| data.insert_temp(choice_id, field.clone()));
+        }
+        if removed.is_none() && added.is_none() {
+            return;
+        }
+        self.change_group_settings(&path, |settings| {
+            if let Some(name) = removed {
+                settings.shift_remove(&name);
+            }
+            if let Some((name, field)) = added {
+                settings.insert(name, (node.to_string(), field));
+            }
+        });
+    }
+
+    /// Changes the settings a group file exposes, as one undo step
+    fn change_group_settings(&mut self, path: &Path, change: impl FnOnce(&mut indexmap::IndexMap<String, (String, String)>)) {
+        let Ok((group, _)) = self.get_group(path) else {
+            return;
+        };
+        let before = group.clone();
+        change(&mut group.settings);
+        if *group == before {
+            return;
+        }
+        self.undo.push(UndoStep::Group {
+            path: path.to_path_buf(),
+            group: Box::new(before),
+        });
+        self.redo.clear();
+        self.last_edit = None;
+        self.update_expansion();
     }
 
     /// Whether and where the node is written by Run and Batch
     fn show_output_settings(&mut self, ui: &mut egui::Ui, node: &str) {
-        let Some(pipeline) = &self.pipeline else {
+        let Some(pipeline) = self.group_view.as_ref().or(self.pipeline.as_ref()) else {
             return;
         };
+        // In a group: whether the node is one of the group's outputs
+        if !self.entered.is_empty() {
+            let mut enabled = pipeline.outputs.contains_key(node);
+            if ui
+                .checkbox(&mut enabled, "output of the group")
+                .on_hover_text("nodes using the group read it; the first output is the group's own result")
+                .changed()
+            {
+                self.apply_graph_action(GraphAction::ToggleOutput(node.to_string()));
+            }
+            return;
+        }
         let output = pipeline.outputs.get(node).cloned();
         let mut enabled = output.is_some();
         if ui.checkbox(&mut enabled, "write to a file").changed() {
@@ -1577,14 +2394,18 @@ impl Document {
     }
 
     fn show_graph(&mut self, ui: &mut egui::Ui) {
-        let Some(pipeline) = &self.pipeline else {
+        let Some(pipeline) = self.group_view.as_ref().or(self.pipeline.as_ref()) else {
             return;
         };
         let nodes: HashMap<String, NodeState> = pipeline
             .nodes
             .keys()
             .map(|node| {
-                let state = match (self.session.get_result(node), self.textures.get(node)) {
+                let state = match (self.get_result(node), self.textures.get(&self.get_expanded_name(node))) {
+                    (Some(Ok(value)), _) if matches!(value.as_ref(), Value::Number(_)) => match value.as_ref() {
+                        Value::Number(number) => NodeState::Number(format_number(*number)),
+                        _ => NodeState::Waiting(None),
+                    },
                     (Some(Ok(_)), Some(textures)) => NodeState::Ready {
                         texture: textures.view.id(),
                         width: textures.width,
@@ -1599,9 +2420,12 @@ impl Document {
                 (node.clone(), state)
             })
             .collect();
+        let selection = self.get_selection();
         let marked = Marked {
             selected: self.selected.as_deref(),
+            selection: &selection,
             pinned: self.pinned.as_deref(),
+            in_group: !self.entered.is_empty(),
         };
         let actions = graph::show_graph(ui, &mut self.graph, pipeline, &nodes, marked);
         for action in actions {
@@ -1609,13 +2433,9 @@ impl Document {
         }
     }
 
-    fn show_pixel(&self, ui: &mut egui::Ui, node: &str) {
-        let Some((x, y)) = self.hovered else {
-            ui.weak("point at a pixel to inspect it");
-            return;
-        };
+    fn show_pixel(&self, ui: &mut egui::Ui, node: &str, x: usize, y: usize) {
         ui.label(format!("pixel {x}, {y}"));
-        let Some(Ok(value)) = self.session.get_result(node) else {
+        let Some(Ok(value)) = self.get_result(node) else {
             return;
         };
         match value.as_ref() {
@@ -1650,9 +2470,10 @@ impl Document {
                 let set = mask.get_values()[y * mask.get_width() + x];
                 ui.strong(if set { "set" } else { "not set" });
             }
+            Value::Number(_) => (),
         }
         if let Some(mask) = &self.overlay
-            && let Some(Ok(value)) = self.session.get_result(mask)
+            && let Some(Ok(value)) = self.get_result(mask)
             && let Value::Mask(mask_value) = value.as_ref()
             && mask_value.get_width() > x
             && mask_value.get_height() > y
@@ -1741,11 +2562,19 @@ impl Document {
                 egui::ScrollArea::vertical().show(ui, |ui| self.show_inspector(ui));
             });
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.view == View::Graph && self.show_pane {
+            self.hovered = None;
+            // Beside the graph, the shown node; beside the Preview view, the
+            // pinned node while another is previewed or painted
+            let pane = match self.view {
+                View::Graph if self.show_pane => Some(self.get_shown_node()),
+                View::Graph => None,
+                View::Preview => self.get_pinned_beside().map(Some),
+            };
+            if let Some(node) = pane {
                 egui::Panel::right("pane")
                     .resizable(true)
                     .default_size(360f32)
-                    .show(ui, |ui| self.show_pane(ui));
+                    .show(ui, |ui| self.show_pane(ui, node));
             }
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.view, View::Graph, "Graph");
@@ -1755,14 +2584,114 @@ impl Document {
                     if ui.button("Fit").clicked() {
                         self.graph.fit();
                     }
+                    if ui.button("Collapse all").clicked() {
+                        self.set_all_collapsed(true);
+                    }
+                    if ui.button("Expand all").clicked() {
+                        self.set_all_collapsed(false);
+                    }
+                    if ui
+                        .add_enabled(self.selected.is_some(), egui::Button::new("Group…"))
+                        .on_hover_text("move the selected nodes into a new group file (Ctrl+G)")
+                        .clicked()
+                    {
+                        self.group_selection();
+                    }
                     ui.checkbox(&mut self.show_pane, "Preview pane");
-                    ui.weak("right-click to add · drag ports to connect · Delete removes · P pins · double-click previews");
+                    ui.weak("right-click to add · drag ports to connect · Shift+drag selects · Ctrl+C/V copies · Delete removes · P pins · C collapses · double-click previews or enters a group");
                 }
             });
+            // Where the graph is: the pipeline, or groups entered
+            if !self.entered.is_empty() {
+                let mut left = None;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.link("pipeline").clicked() {
+                        left = Some(0);
+                    }
+                    let depth = self.entered.len();
+                    for (position, (node, path)) in self.entered.iter().enumerate() {
+                        ui.label("›");
+                        let file = path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+                        let dirty = self.groups.get(path).is_some_and(|(edited, saved)| edited != saved);
+                        let text = format!("{node} ({file}{})", if dirty { " •" } else { "" });
+                        match position + 1 < depth {
+                            true => {
+                                if ui.link(text).clicked() {
+                                    left = Some(position + 1);
+                                }
+                            }
+                            false => {
+                                ui.strong(text);
+                            }
+                        }
+                    }
+                    ui.weak("· editing the group file; previews use this group node's inputs");
+                });
+                if let Some(depth) = left {
+                    self.leave_group(depth);
+                }
+            }
             match self.view {
                 View::Graph => self.show_graph(ui),
                 View::Preview => self.show_preview(ui),
             }
         });
     }
+}
+
+/// Modification time and length of a file
+type FileStamp = (Option<SystemTime>, u64);
+
+fn get_file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|metadata| (metadata.modified().ok(), metadata.len()))
+}
+
+/// The path with `..` steps taken, without reading the disk
+fn get_normalized(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir if normalized.file_name().is_some() => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => (),
+            component => normalized.push(component),
+        }
+    }
+    normalized
+}
+
+/// `path` as seen from `dir`, with forward slashes
+fn get_relative_path_string(path: &Path, dir: &Path) -> String {
+    let path: Vec<_> = path.components().collect();
+    let dir: Vec<_> = dir.components().collect();
+    let common = path.iter().zip(&dir).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return path.iter().collect::<PathBuf>().to_string_lossy().replace('\\', "/");
+    }
+    let parts: Vec<String> = std::iter::repeat_n("..".to_string(), dir.len() - common)
+        .chain(path[common..].iter().map(|part| part.as_os_str().to_string_lossy().to_string()))
+        .collect();
+    parts.join("/")
+}
+
+/// The RON of a field of `edited`, to set on `inner`. A field at its
+/// default is not written, so its text is looked for among the usual
+/// defaults; None when it equals `inner`'s own value
+fn get_setting_text(inner: &Op, edited: &Op, field: &str) -> Option<String> {
+    if let Some(text) = edited.get_setting(field) {
+        return Some(text);
+    }
+    // Only a field the group file sets needs its default written
+    inner.get_setting(field)?;
+    ["None", "false", "0", "Linear", "Horizontal", "Image"]
+        .into_iter()
+        .find(|candidate| inner.apply_setting(field, candidate).is_ok_and(|op| op == *edited))
+        .map(str::to_string)
+}
+
+/// A number as short as it reads exactly, up to 4 decimals
+pub fn format_number(number: f64) -> String {
+    let text = format!("{number:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }

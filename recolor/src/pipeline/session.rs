@@ -14,6 +14,7 @@ use dpal::color_palette::{
 };
 
 use super::format::{Amount, Direction, Input, MapSource, Op, PaintKind, Pipeline};
+use super::number::{Num, SizeAxis};
 use super::dither::create_dither_mask;
 use super::layer::Layer;
 use super::noise::get_noise;
@@ -22,6 +23,7 @@ use super::template::{expand_template, get_template_keys};
 pub enum Value {
     Image(IndexedImage),
     Mask(Mask),
+    Number(f64),
 }
 
 /// Why a node has no value
@@ -32,7 +34,7 @@ pub enum NodeError {
     /// An input of the node has no value
     Blocked { input: String },
     /// A required input is not connected to any node
-    Unconnected { field: &'static str },
+    Unconnected { field: String },
     /// A path of the node uses a parameter without a value
     MissingParam { param: String },
 }
@@ -253,7 +255,7 @@ impl Session {
             .into_iter()
             .find(|slot| !slot.optional && slot.node.is_none())
         {
-            return Err(NodeError::Unconnected { field: slot.field });
+            return Err(NodeError::Unconnected { field: slot.field.to_string() });
         }
         let missing = op
             .get_file_templates()
@@ -296,7 +298,13 @@ impl Session {
                 None => Ok(None),
             }
         };
-        evaluate_op(palette, op, &inputs, &files, &get_layer)
+        // Settings reading number nodes take their numbers
+        let get_number = |node: &str| match inputs.get(node).map(|value| value.as_ref()) {
+            Some(Value::Number(number)) => Some(*number),
+            _ => None,
+        };
+        let op = op.resolve_numbers(&get_number).map_err(NodeError::Failed)?;
+        evaluate_op(palette, &op, &inputs, &files, &get_layer)
             .map(Arc::new)
             .map_err(NodeError::Failed)
     }
@@ -317,6 +325,7 @@ impl Session {
         match value.as_ref() {
             Value::Image(image) => palette.save_image_as(image, path, format).map(|_| ()),
             Value::Mask(mask) => mask.save(path),
+            Value::Number(number) => return Err(format!("node \"{node}\" is the number {number}, not an image to write")),
         }
         .map_err(|error| error.to_string())
     }
@@ -435,11 +444,11 @@ fn evaluate_op(
 ) -> Result<Value, String> {
     let get_image = |node: &str| match inputs[node].as_ref() {
         Value::Image(image) => image,
-        Value::Mask(_) => unreachable!("kinds are checked before evaluation"),
+        _ => unreachable!("kinds are checked before evaluation"),
     };
     let get_mask = |node: &str| match inputs[node].as_ref() {
         Value::Mask(mask) => mask,
-        Value::Image(_) => unreachable!("kinds are checked before evaluation"),
+        _ => unreachable!("kinds are checked before evaluation"),
     };
     let shift_lightness = |input: &str, op: LightnessOp, amounts: Amounts| {
         palette
@@ -448,7 +457,7 @@ fn evaluate_op(
             .map_err(|error| error.to_string())
     };
     let get_amounts = |input: &str, amount: &Amount| match amount {
-        Amount::Constant(amount) => Ok(Amounts::Constant(*amount)),
+        Amount::Constant(amount) => Ok(Amounts::Constant(amount.get())),
         Amount::From { from, .. } if from.get_node().is_empty() => {
             Err("input \"amount\" is not connected".to_string())
         }
@@ -459,7 +468,7 @@ fn evaluate_op(
                 image.get_width(),
                 image.get_height(),
                 from.get_placement(),
-                *scale,
+                scale.get(),
             ))
         }
     };
@@ -473,6 +482,9 @@ fn evaluate_op(
     let wrap_error = |error: PaletteError| error.to_string();
 
     Ok(match op {
+        // Both are replaced by the nodes they stand for before evaluation
+        Op::Input { .. } => return Err("Input nodes belong in group files".to_string()),
+        Op::Group { path, .. } => return Err(format!("group {path} was not expanded")),
         Op::Load { .. } => {
             Value::Image(palette.quantise_image(&LoadedImage::load(files[0]).map_err(wrap_error)?))
         }
@@ -488,7 +500,7 @@ fn evaluate_op(
                     let image = get_image(node);
                     (image.get_width(), image.get_height())
                 }
-                None => (*width, *height),
+                None => (width.get(), height.get()),
             };
             check_size(width, height)?;
             let layer = get_layer(files[0])?
@@ -514,10 +526,11 @@ fn evaluate_op(
             height,
             index,
         } => {
-            check_size(*width, *height)?;
+            let (width, height) = (width.get(), height.get());
+            check_size(width, height)?;
             Value::Image(
                 palette
-                    .create_filled_image(*width, *height, PaletteIndex::from(*index))
+                    .create_filled_image(width, height, PaletteIndex::from(index.get()))
                     .map_err(wrap_error)?,
             )
         }
@@ -528,19 +541,21 @@ fn evaluate_op(
             from,
             to,
             direction,
+            falloff,
         } => {
-            check_size(*width, *height)?;
+            let (width, height, from, to) = (width.get(), height.get(), from.get(), to.get());
+            check_size(width, height)?;
             let range = resolve_range(palette, range)?;
             let get_progress = |position: usize, length: usize| match length {
                 1 => 0f32,
                 _ => position as f32 / (length - 1) as f32,
             };
-            Value::Image(palette.create_lightness_image(*width, *height, range, |x, y| {
+            Value::Image(palette.create_lightness_image(width, height, range, |x, y| {
                 let progress = match direction {
-                    Direction::Horizontal => get_progress(x, *width),
-                    Direction::Vertical => get_progress(y, *height),
+                    Direction::Horizontal => get_progress(x, width),
+                    Direction::Vertical => get_progress(y, height),
                 };
-                (from + (to - from) * progress) * 100f32
+                (from + (to - from) * falloff.apply(progress)) * 100f32
             }))
         }
         Op::Remap { input, map } => {
@@ -568,7 +583,7 @@ fn evaluate_op(
         } => shift_lightness(
             input,
             LightnessOp::Contrast {
-                pivot: pivot.map(|pivot| pivot * 100f32),
+                pivot: pivot.as_ref().map(|pivot| pivot.get() * 100f32),
             },
             get_amounts(input, amount)?,
         )?,
@@ -579,11 +594,12 @@ fn evaluate_op(
         } => {
             // Factor 1 − s · (1 − L_by/100): reading `by` with scale s
             // gives s · L_by/100, so 1 − s is added
+            let strength = strength.get();
             let amounts = match get_amounts(
                 input,
                 &Amount::From {
                     from: by.clone(),
-                    scale: *strength,
+                    scale: Num::Value(strength),
                 },
             )? {
                 Amounts::PerPixel {
@@ -616,7 +632,7 @@ fn evaluate_op(
                         Amounts::Constant(amount) => Some(*amount),
                         Amounts::PerPixel { values, .. } => values[position],
                     };
-                    let noise = get_noise(position % width, position / width, pixel.get_index().get_position(), *seed);
+                    let noise = get_noise(position % width, position / width, pixel.get_index().get_position(), seed.get());
                     amount.map(|amount| amount * (noise - 0.5))
                 })
                 .collect();
@@ -632,7 +648,7 @@ fn evaluate_op(
         }
         Op::Invert { input } => shift_lightness(input, LightnessOp::Invert, Amounts::Constant(0f32))?,
         Op::StepMask { input, lightness } => Value::Mask(get_image(input).make_mask(MaskType::Step {
-            lightness: *lightness,
+            lightness: lightness.get(),
         })),
         Op::RangeMask { input, ranges } => {
             let ranges = resolve_ranges(palette, ranges).map_err(|problems| problems.join("; "))?;
@@ -642,7 +658,7 @@ fn evaluate_op(
             input,
             pattern,
             offset,
-        } => Value::Mask(create_dither_mask(get_image(input), *pattern, *offset)),
+        } => Value::Mask(create_dither_mask(get_image(input), *pattern, (offset.0.get(), offset.1.get()))),
         Op::AlphaMask { input } => Value::Mask(get_image(input).make_alpha_mask()),
         Op::SetAlpha { input, mask } => {
             let image = get_image(input);
@@ -674,8 +690,9 @@ fn evaluate_op(
                     .map_err(wrap_error)?,
             )
         }
-        Op::ScaleInt { input, factor } => {
-            Value::Image(get_image(input).scale_int(*factor).map_err(wrap_error)?)
+        Op::Scale { input, x, y } => {
+            let x = x.get();
+            Value::Image(get_image(input).scale(x, y.as_ref().map_or(x, Num::get)))
         }
         Op::Crop {
             input,
@@ -686,17 +703,18 @@ fn evaluate_op(
             wrap,
         } => {
             let image = get_image(input);
-            Value::Image(match (*wrap, usize::try_from(*x), usize::try_from(*y)) {
+            let (x, y, width, height) = (x.get(), y.get(), width.get(), height.get());
+            Value::Image(match (*wrap, usize::try_from(x), usize::try_from(y)) {
                 // The image tiled so that (x, y) lands on the corner
-                (true, _, _) => image.tile(*width, *height, -*x, -*y),
+                (true, _, _) => image.tile(width, height, -x, -y),
                 (false, Ok(x), Ok(y)) if x + width <= image.get_width() && y + height <= image.get_height() => {
-                    image.crop(x, y, *width, *height)
+                    image.crop(x, y, width, height)
                 }
                 (false, _, _) => {
                     return Err(format!(
                         "the region {x}, {y} to {}, {} lies outside the {}x{} image; wrap lets it continue across the edges",
-                        x + *width as i64,
-                        y + *height as i64,
+                        x + width as i64,
+                        y + height as i64,
                         image.get_width(),
                         image.get_height()
                     ));
@@ -711,14 +729,27 @@ fn evaluate_op(
             at,
         } => Value::Image(
             get_image(input)
-                .tile(*width, *height, at.0, at.1)
+                .tile(width.get(), height.get(), at.0.get(), at.1.get())
                 .map_err(wrap_error)?,
         ),
         Op::Mirror { input, axis } => Value::Image(get_image(input).mirror((*axis).into())),
         Op::Rotate {
             input,
             quarter_turns,
-        } => Value::Image(get_image(input).rotate(*quarter_turns)),
+        } => Value::Image(get_image(input).rotate(quarter_turns.get())),
+        Op::Number { value } => Value::Number(*value),
+        Op::Math { op, a, b } => Value::Number(op.apply(a.get(), b.get())?),
+        Op::Round { input, mode } => match inputs[input.as_str()].as_ref() {
+            Value::Number(number) => Value::Number(mode.apply(*number)),
+            _ => unreachable!("kinds are checked before evaluation"),
+        },
+        Op::Size { input, axis } => {
+            let image = get_image(input);
+            Value::Number(match axis {
+                SizeAxis::Width => image.get_width(),
+                SizeAxis::Height => image.get_height(),
+            } as f64)
+        }
     })
 }
 
@@ -953,7 +984,7 @@ mod tests {
             match session.get_result(node) {
                 Some(Ok(value)) => match value.as_ref() {
                     Value::Image(image) => image.clone(),
-                    Value::Mask(_) => panic!("{node} is a mask"),
+                    _ => panic!("{node} is not an image"),
                 },
                 other => panic!("{node}: {:?}", other.map(|result| result.as_ref().err())),
             }
@@ -1009,7 +1040,7 @@ mod tests {
         evaluate(&mut session, &pipeline);
         assert_eq!(
             session.get_result("lonely").unwrap().as_ref().err(),
-            Some(&NodeError::Unconnected { field: "input" })
+            Some(&NodeError::Unconnected { field: "input".to_string() })
         );
         assert!(matches!(session.get_result("after"), Some(Err(NodeError::Blocked { .. }))));
         assert!(matches!(session.get_result("maskless"), Some(Ok(_))));
@@ -1045,4 +1076,50 @@ mod tests {
         evaluate(&mut session, &pipeline);
         assert!(matches!(session.get_result("fine"), Some(Ok(_))));
     }
+
+    #[test]
+    fn numbers_drive_settings() {
+        let dir = create_fixture("numbers");
+        let pipeline = parse(
+            r#""src": Load(path: "{input}"),
+               "width": Size(input: "src", axis: Width),
+               "half": Math(op: Divide, a: "width", b: 2.6),
+               "rounded": Round(input: "half", mode: Down),
+               "strip": Gradient(width: "half", height: "width", range: "Gray", from: 0.9, to: 0.1),
+               "down": Gradient(width: "rounded", height: 1, range: "Gray", from: 0.9, to: 0.1),
+               "placed": Combine(base: "src", over: (node: "strip", at: ("rounded", 1), wrap: false)),
+               "zero": Math(op: Divide, a: 1, b: 0),
+               "broken": Fill(width: "zero", height: 1, index: 0),
+               "wrapped": Math(op: Modulo, a: -1, b: "width"),"#,
+        );
+        let mut session = create_session(&dir, "texture.png");
+        evaluate(&mut session, &pipeline);
+        let get_number = |node: &str| match session.get_result(node) {
+            Some(Ok(value)) => match value.as_ref() {
+                Value::Number(number) => *number,
+                _ => panic!("{node} is not a number"),
+            },
+            other => panic!("{node}: {:?}", other.map(|result| result.as_ref().err())),
+        };
+        let get_size = |node: &str| match session.get_result(node) {
+            Some(Ok(value)) => match value.as_ref() {
+                Value::Image(image) => (image.get_width(), image.get_height()),
+                _ => panic!("{node} is not an image"),
+            },
+            other => panic!("{node}: {:?}", other.map(|result| result.as_ref().err())),
+        };
+        assert_eq!(get_number("width"), 4f64);
+        assert_eq!(get_number("rounded"), 1f64);
+        assert_eq!(get_number("wrapped"), 3f64);
+        // 4 / 2.6 = 1.54 rounds to 2 where a width is whole
+        assert_eq!(get_size("strip"), (2, 4));
+        assert_eq!(get_size("down"), (1, 1));
+        assert_eq!(get_size("placed"), (4, 4));
+        assert!(matches!(session.get_result("zero"), Some(Err(NodeError::Failed(problem))) if problem.contains("zero")));
+        assert!(matches!(session.get_result("broken"), Some(Err(NodeError::Blocked { .. }))));
+        // A number is no image: Gradient's width takes it, Combine's base does not
+        let wrong = parse(r#""n": Number(value: 3), "c": Invert(input: "n"),"#);
+        assert!(wrong.check_structure(&["c".to_string()]).is_err());
+    }
 }
+
