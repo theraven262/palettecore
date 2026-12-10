@@ -15,7 +15,7 @@ mod transform;
 pub use crate::error::{
     ImageError, MappingError, PaletteConstructionError, PaletteError, PaletteRetrievalError,
 };
-pub use crate::geometry::Axis;
+pub use crate::geometry::{Axis, ScaleFactor};
 pub use crate::indexed_image::{IndexedImage, Pixel};
 pub use crate::placement::Placement;
 pub use mapping::{PaletteMapping, StoredMapping};
