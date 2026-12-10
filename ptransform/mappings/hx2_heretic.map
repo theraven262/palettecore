@@ -1,0 +1,28 @@
+(
+    transforms: [
+        Multiply(factor: 1.175),
+    ],
+    pairs: [
+        ("Grayscale", "Grayscale"),
+        ("SteelBlue", "Steel"),
+        ("MarbleBrown", "Sand"),
+        ("GhostGreen", "Ghost"),
+        ("SandBrown", "Sand"),
+        ("Emerald", "DullGreen"),
+        ("DirtBrown", "Dirt"),
+        ("Red", "Red"),
+        ("Blue", "Blue"),
+        ("Gold", "Gold"),
+        ("Green", "Green"),
+        ("DullRed", "Red"),
+        ("ReddishBrown", "Red"),
+        ("DustBrown", "Sand"),
+        ("YellowBrown", "Sand"),
+        ("SkinBrown", "Dirt"),
+        ("Violet", "Pink"),
+        ("AcidGreen", "Green"),
+        ("DarkBlue", "Blue"),
+        ("Lava", "Flame"),
+        ("JustWhite", "Grayscale"),
+    ],
+)
