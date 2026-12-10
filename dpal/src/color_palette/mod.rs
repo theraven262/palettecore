@@ -6,8 +6,6 @@ use crate::color::{ConvertibleColor, PaletteColor};
 
 mod mapping;
 mod mask;
-#[cfg(feature = "plot")]
-mod plot;
 mod range;
 mod save;
 mod transform;
