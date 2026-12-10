@@ -1,0 +1,6 @@
+// Swaps red and blue, turns light brown into dull green
+[
+    ("Red", "Blue"),
+    ("Blue", "Red"),
+    ("LightBrown", "DullGreen"),
+]

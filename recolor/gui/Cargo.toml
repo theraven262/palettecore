@@ -1,0 +1,12 @@
+[package]
+name = "recolor-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.5", features = ["derive"] }
+dpal = { version = "0.1.0", path = "../../dpal" }
+eframe = "=0.37.0"
+indexmap = "2.14.2"
+rfd = "=0.17.2"
+recolor = { version = "0.1.0", path = ".." }
