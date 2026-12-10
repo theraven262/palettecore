@@ -10,6 +10,3 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 ron = "0.12.1"
 serde = { version = "1.0.228", features = ["derive"] }
-
-[workspace]
-members = ["gui"]

@@ -8,6 +8,3 @@ clap = { version = "4.6.1", features = ["derive"] }
 dpal = { version = "0.1.0", path = "../dpal" }
 image = "0.25.10"
 palette = "0.7.6"
-
-[workspace]
-members = ["gui"]
