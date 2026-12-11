@@ -1,8 +1,10 @@
 //! Palette editor: dividing a palette into ranges by perceived lightness,
-//! and changing its colors with a stack of steps
+//! and changing its colors with a stack of steps, and making the extra
+//! palettes of a PLAYPAL from them
 
 mod app;
 mod chart;
+mod effects;
 mod grid;
 mod model;
 mod preview;

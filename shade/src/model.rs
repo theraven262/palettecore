@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use palettecore::color::ConvertibleColor;
 use palettecore::color_palette::RangeDefinition;
-use palettecore::palette_edit::{Step, apply_steps};
+use palettecore::palette_edit::{Effect, Effects, Step, apply_steps, create_effect_palette, create_playpal};
 use palettecore_widgets::{Numbers, Swatch};
 use eframe::egui::Color32;
 
@@ -23,6 +23,8 @@ pub enum Mode {
     Ranges,
     /// Changing the colors with a stack of steps
     Colors,
+    /// Making the extra palettes of a PLAYPAL from the result
+    Effects,
 }
 
 /// Which colors are shown
@@ -105,6 +107,16 @@ pub struct Model {
     pub show_lightness: bool,
     pub show_indices: bool,
     pub dim_extensions: bool,
+    /// The extra palettes, when the edit makes a PLAYPAL
+    pub effects: Option<Effects>,
+    /// The PLAYPAL palette shown in the effects mode; 0 is the result
+    pub shown_palette: usize,
+    pub selected_effect: Option<Effect>,
+    /// Editing the selected range's settings of the effect rather than the
+    /// defaults
+    pub edit_range_effect: bool,
+    /// Problems of the effect settings, such as missing ranges
+    pub effect_problems: Vec<String>,
 }
 
 impl Model {
@@ -128,6 +140,11 @@ impl Model {
             show_lightness: true,
             show_indices: false,
             dim_extensions: false,
+            effects: None,
+            shown_palette: 0,
+            selected_effect: None,
+            edit_range_effect: false,
+            effect_problems: vec![],
         }
     }
 
@@ -146,7 +163,12 @@ impl Model {
             (Mode::Colors, View::Step, Some(step)) => {
                 apply_steps(&self.source, &self.definitions, &self.steps[..=step.min(self.steps.len().saturating_sub(1))]).0
             }
+            (Mode::Effects, _, _) => self.get_effect_palette(&result).unwrap_or(result),
             _ => result,
+        };
+        self.effect_problems = match &self.effects {
+            Some(effects) => effects.check(&self.definitions),
+            None => vec![],
         };
         self.swatches = shown.iter().map(Swatch::create_rounded).collect();
         self.check_ranges();
@@ -155,6 +177,32 @@ impl Model {
     /// Every step applied, as saved
     pub fn get_result(&self) -> Vec<ConvertibleColor> {
         apply_steps(&self.source, &self.definitions, &self.steps).0
+    }
+
+    /// The result's colors as 8-bit sRGB, as exported
+    fn get_rgb8(colors: &[ConvertibleColor]) -> Vec<[u8; 3]> {
+        colors
+            .iter()
+            .map(|color| {
+                let [red, green, blue, _] = color.get_rgba8();
+                [red, green, blue]
+            })
+            .collect()
+    }
+
+    /// The shown PLAYPAL palette made from the result, when it is one of
+    /// an effect's
+    fn get_effect_palette(&self, result: &[ConvertibleColor]) -> Option<Vec<ConvertibleColor>> {
+        let effects = self.effects.as_ref()?;
+        let (group, position) = effects.layout.get_palette_effect(self.shown_palette)?;
+        let colors = create_effect_palette(&Model::get_rgb8(result), &self.definitions, effects, group, position);
+        Some(colors.iter().map(|[red, green, blue]| ConvertibleColor::from_rgba8([*red, *green, *blue, 255])).collect())
+    }
+
+    /// Every palette of the PLAYPAL, the result first
+    pub fn get_playpal(&self) -> Option<Vec<Vec<[u8; 3]>>> {
+        let effects = self.effects.as_ref()?;
+        Some(create_playpal(&Model::get_rgb8(&self.get_result()), &self.definitions, effects))
     }
 
     /// Updates the owners of each index
@@ -229,7 +277,7 @@ impl Model {
     pub fn get_shown_weight(&self, index: usize) -> Option<f32> {
         match self.mode {
             Mode::Colors => Some(self.steps.get(self.selected_step?)?.get_weight(index)),
-            Mode::Ranges => None,
+            Mode::Ranges | Mode::Effects => None,
         }
     }
 

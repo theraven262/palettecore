@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 image = "0.25.10"
 palette = "0.7.6"
+indexmap = { version = "2.14.2", features = ["serde"] }
 png = "0.18.1"
 ron = "0.12.1"
 serde = { version = "1.0.228", features = ["serde_derive"] }

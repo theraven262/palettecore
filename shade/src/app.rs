@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use palettecore::LoadedImage;
 use palettecore::color_palette::{PaletteConstructionError, PaletteError, RangeDefinition, RangeSet};
-use palettecore::palette_edit::{Operation, PaletteEdit, PaletteFormat, Setting, Step, save_colors};
+use palettecore::palette_edit::{Effects, Operation, PaletteEdit, PaletteFormat, Setting, Step, save_colors, save_playpal};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
 
 use palettecore_widgets::{History, Watched, get_modified, get_relative, show_fixed_rows};
 
+use crate::effects::EffectsAction;
 use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
 use crate::preview::{Preview, read_image};
 
@@ -43,6 +44,7 @@ const RANGE_TOOLS: [ToolEntry; 4] = [
     ),
     (Tool::Erase, Key::X, "Erase", "remove colors from the selected range"),
 ];
+const EFFECT_TOOLS: [ToolEntry; 1] = [SELECT];
 const COLOR_TOOLS: [ToolEntry; 2] = [
     SELECT,
     (Tool::Weight, Key::W, "Weight", "paint the selected step's weights with the brush"),
@@ -76,11 +78,16 @@ impl Pending {
     }
 }
 
+/// What the colors shown depend on besides the edits: mode, view,
+/// selected step and PLAYPAL palette
+type Shown = (Mode, View, Option<usize>, usize);
+
 /// What undo restores
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     definitions: Vec<RangeDefinition>,
     steps: Vec<Step>,
+    effects: Option<Effects>,
 }
 
 pub struct App {
@@ -90,6 +97,8 @@ pub struct App {
     edit: Watched,
     /// Where the edited colors are exported
     output: Option<PathBuf>,
+    /// Where the PLAYPAL is exported
+    playpal_output: Option<PathBuf>,
     /// The texture or screenshot previewed
     preview: Preview,
     show_preview: bool,
@@ -100,6 +109,7 @@ pub struct App {
     /// The definitions as last loaded or saved
     saved_definitions: Vec<RangeDefinition>,
     saved_steps: Vec<Step>,
+    saved_effects: Option<Effects>,
     history: History<Snapshot>,
     /// The name being typed for the selected range
     name_buffer: Option<(usize, String)>,
@@ -132,6 +142,7 @@ impl App {
             ranges: Watched::default(),
             edit: Watched::default(),
             output: None,
+            playpal_output: None,
             preview: Preview::new(),
             show_preview: !previews.is_empty(),
             hovered_in_preview: false,
@@ -139,6 +150,7 @@ impl App {
             model: Model::new(),
             saved_definitions: vec![],
             saved_steps: vec![],
+            saved_effects: None,
             history: History::default(),
             name_buffer: None,
             problems: vec![],
@@ -169,13 +181,14 @@ impl App {
     }
 
     fn is_edit_dirty(&self) -> bool {
-        self.model.steps != self.saved_steps
+        self.model.steps != self.saved_steps || self.model.effects != self.saved_effects
     }
 
     fn get_snapshot(&self) -> Snapshot {
         Snapshot {
             definitions: self.model.definitions.clone(),
             steps: self.model.steps.clone(),
+            effects: self.model.effects.clone(),
         }
     }
 
@@ -313,6 +326,14 @@ impl App {
             self.load_ranges();
         }
         self.output = edit.output.as_ref().map(|output| directory.join(output));
+        let mut effects = edit.effects;
+        // The window keeps the path, absolute; the effects only settings
+        self.playpal_output = effects
+            .as_mut()
+            .and_then(|effects| effects.output.take())
+            .map(|output| directory.join(output));
+        self.model.effects = effects;
+        self.saved_effects = self.model.effects.clone();
         self.model.steps = edit.steps;
         self.model.selected_step = (!self.model.steps.is_empty()).then_some(0);
         self.saved_steps = self.model.steps.clone();
@@ -320,7 +341,9 @@ impl App {
         self.edit.path = Some(path);
         self.edit.problem = None;
         self.exported = None;
-        self.model.mode = Mode::Colors;
+        if self.model.mode == Mode::Ranges {
+            self.model.mode = Mode::Colors;
+        }
         self.clear_history();
         self.update();
     }
@@ -328,8 +351,11 @@ impl App {
     fn create_edit(&mut self) {
         self.edit = Watched::default();
         self.output = None;
+        self.playpal_output = None;
         self.model.steps.clear();
         self.saved_steps.clear();
+        self.model.effects = None;
+        self.saved_effects = None;
         self.model.selected_step = None;
         self.exported = None;
         self.clear_history();
@@ -356,6 +382,10 @@ impl App {
             ranges: self.ranges.path.as_deref().map(|ranges| get_relative(ranges, &directory)),
             output: self.output.as_deref().map(|output| get_relative(output, &directory)),
             steps: self.model.steps.clone(),
+            effects: self.model.effects.clone().map(|mut effects| {
+                effects.output = self.playpal_output.as_deref().map(|output| get_relative(output, &directory));
+                effects
+            }),
         };
         match edit.save(&path) {
             Ok(()) => {
@@ -363,6 +393,7 @@ impl App {
                 self.edit.path = Some(path);
                 self.edit.problem = None;
                 self.saved_steps = self.model.steps.clone();
+                self.saved_effects = self.model.effects.clone();
                 true
             }
             Err(error) => {
@@ -391,6 +422,31 @@ impl App {
         self.exported = Some(
             save_colors(&self.model.get_result(), PaletteFormat::Png { width, height }, &path)
                 .map(|()| format!("exported to {}", path.display()))
+                .map_err(|error| error.to_string()),
+        );
+    }
+
+    /// Writes every palette of the PLAYPAL
+    fn export_playpal(&mut self, choose: bool) {
+        let path = match (&self.playpal_output, choose) {
+            (Some(path), false) => path.clone(),
+            (current, _) => match App::choose_path(current.as_deref(), "PLAYPAL", &["wad", "lmp"]) {
+                Some(path) => path,
+                None => return,
+            },
+        };
+        let absolute = |path: &Path| std::path::absolute(path).ok();
+        if self.palette.path.as_deref().is_some_and(|palette| absolute(palette) == absolute(&path)) {
+            self.exported = Some(Err("the output would replace the source palette; choose another file".to_string()));
+            return;
+        }
+        let Some(palettes) = self.model.get_playpal() else {
+            return;
+        };
+        self.playpal_output = Some(path.clone());
+        self.exported = Some(
+            save_playpal(&palettes, &path)
+                .map(|()| format!("exported {} palettes to {}", palettes.len(), path.display()))
                 .map_err(|error| error.to_string()),
         );
     }
@@ -429,6 +485,7 @@ impl App {
         if let Some(snapshot) = snapshot {
             self.model.definitions = snapshot.definitions;
             self.model.steps = snapshot.steps;
+            self.model.effects = snapshot.effects;
             self.name_buffer = None;
             self.update();
         }
@@ -449,6 +506,13 @@ impl App {
         // Steps along the range follow it
         for step in &mut self.model.steps {
             rename_along(&mut step.operation, &old, &name);
+        }
+        // So do the effects' settings for it, keeping their place
+        for settings in self.model.effects.iter_mut().flat_map(|effects| effects.settings.values_mut()) {
+            if let Some(position) = settings.ranges.get_index_of(&old) {
+                let fields = settings.ranges.shift_remove(&old).unwrap_or_default();
+                settings.ranges.shift_insert(position, name.clone(), fields);
+            }
         }
     }
 
@@ -503,6 +567,7 @@ impl App {
         match self.model.mode {
             Mode::Ranges => &RANGE_TOOLS,
             Mode::Colors => &COLOR_TOOLS,
+            Mode::Effects => &EFFECT_TOOLS,
         }
     }
 
@@ -556,7 +621,7 @@ impl App {
             if ui.button("Save as…").clicked() {
                 self.save_ranges(true);
             }
-            if self.model.mode == Mode::Colors {
+            if self.model.mode != Mode::Ranges {
                 ui.separator();
                 self.show_edit_files(ui);
             }
@@ -611,6 +676,8 @@ impl App {
             let mode = self.model.mode;
             ui.selectable_value(&mut self.model.mode, Mode::Ranges, "Ranges");
             ui.selectable_value(&mut self.model.mode, Mode::Colors, "Colors");
+            ui.selectable_value(&mut self.model.mode, Mode::Effects, "Effects")
+                .on_hover_text("the extra palettes of a PLAYPAL, made from the result");
             if self.model.mode != mode {
                 self.model.tool = Tool::Select;
             }
@@ -661,10 +728,10 @@ impl App {
             ui.colored_label(ERROR_COLOR, problem);
         }
         match &self.exported {
-            Some(Ok(message)) if self.model.mode == Mode::Colors => {
+            Some(Ok(message)) if self.model.mode != Mode::Ranges => {
                 ui.weak(message);
             }
-            Some(Err(problem)) if self.model.mode == Mode::Colors => {
+            Some(Err(problem)) if self.model.mode != Mode::Ranges => {
                 ui.colored_label(ERROR_COLOR, problem);
             }
             _ => (),
@@ -842,7 +909,7 @@ impl App {
     }
 
     /// Records the frame's edits for undo and brings the colors up to date
-    fn finish_frame(&mut self, start: Snapshot, shown: (Mode, View, Option<usize>), held: bool) {
+    fn finish_frame(&mut self, start: Snapshot, shown: Shown, held: bool) {
         let now = self.get_snapshot();
         self.history.record(&start, &now, held);
         if now != start || shown != self.get_shown() {
@@ -850,8 +917,8 @@ impl App {
         }
     }
 
-    fn get_shown(&self) -> (Mode, View, Option<usize>) {
-        (self.model.mode, self.model.view, self.model.selected_step)
+    fn get_shown(&self) -> Shown {
+        (self.model.mode, self.model.view, self.model.selected_step, self.model.shown_palette)
     }
 
     /// Asks what to do with unsaved edits before closing or replacing them
@@ -961,6 +1028,18 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(380f32)
                 .show(ui, |ui| crate::steps::show_steps(ui, &mut self.model));
+        }
+        if self.model.mode == Mode::Effects {
+            let output = self.playpal_output.clone();
+            let action = egui::Panel::right("effects")
+                .resizable(true)
+                .default_size(380f32)
+                .show(ui, |ui| crate::effects::show_effects(ui, &mut self.model, output.as_deref()))
+                .inner;
+            match action {
+                Some(EffectsAction::Export(choose)) => self.export_playpal(choose),
+                None => (),
+            }
         }
         egui::CentralPanel::default().show(ui, |ui| {
             if self.show_preview {

@@ -2881,6 +2881,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "eframe",
+ "indexmap",
  "palettecore",
  "palettecore-widgets",
  "rfd",
@@ -2915,6 +2916,7 @@ name = "palettecore"
 version = "0.1.0"
 dependencies = [
  "image",
+ "indexmap",
  "palette",
  "png",
  "ron",

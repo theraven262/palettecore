@@ -13,10 +13,15 @@ use serde::{Deserialize, Serialize};
 use crate::color::ConvertibleColor;
 use crate::color_palette::RangeDefinition;
 
+mod effects;
 mod output;
 mod preview;
 
-pub use output::{PaletteFormat, save_colors};
+pub use effects::{
+    Effect, EffectCurve, EffectFields, EffectGroup, EffectSettings, Effects, End, HuePath, Interpolation, PlaypalLayout,
+    ResolvedEffect, Target, create_effect_palette, create_playpal,
+};
+pub use output::{PaletteFormat, save_colors, save_playpal};
 pub use preview::{IndexSource, PreviewImage, read_preview_image};
 
 /// A number an operation uses: the same for every index, or varying along
@@ -131,17 +136,33 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PaletteEdit {
     pub palette: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub ranges: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub output: Option<String>,
     pub steps: Vec<Step>,
+    /// The extra palettes of a PLAYPAL made from the result
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
+    pub effects: Option<Effects>,
+}
+
+/// Writes optional settings without `Some(…)`, as they are read
+fn write_inner<T: Serialize, S: serde::Serializer>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => value.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 impl PaletteEdit {
+    /// Reads an edit; optional settings are written with or without
+    /// `Some(…)`
     pub fn load(path: &Path) -> Result<Self, String> {
         let source = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        ron::from_str(&source).map_err(|error| format!("{}: {error}", path.display()))
+        ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+            .from_str(&source)
+            .map_err(|error| format!("{}: {error}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -266,7 +287,7 @@ fn apply_each(
 /// The color with chroma reduced until it lies in sRGB, keeping Oklch
 /// lightness and hue; then given the perceived lightness of `original` when
 /// asked
-fn get_fitted(original: &ConvertibleColor, mut lch: Oklcha, keep_lightness: bool) -> ConvertibleColor {
+pub(super) fn get_fitted(original: &ConvertibleColor, mut lch: Oklcha, keep_lightness: bool) -> ConvertibleColor {
     let is_inside = |lch: &Oklcha| Srgb::from_color_unclamped(lch.color).is_within_bounds();
     if !is_inside(&lch) {
         let (mut low, mut high) = (0f32, lch.chroma);
@@ -435,11 +456,53 @@ mod tests {
                 .into_iter()
                 .map(|operation| get_step(operation, &[(3, 0.25), (4, 1f32)]))
                 .collect(),
+            effects: None,
         };
         let path = std::env::temp_dir().join(format!("palettecore-edit-{}.ron", std::process::id()));
         edit.save(&path).unwrap();
         let loaded = PaletteEdit::load(&path);
         fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.unwrap(), edit);
+    }
+
+    #[test]
+    fn older_edits_with_some_are_read() {
+        let source = "(palette: \"a.png\", ranges: Some(\"a.ranges\"), output: Some(\"b.png\"), steps: [])";
+        let path = std::env::temp_dir().join(format!("palettecore-old-edit-{}.ron", std::process::id()));
+        fs::write(&path, source).unwrap();
+        let loaded = PaletteEdit::load(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.unwrap().output.as_deref(), Some("b.png"));
+    }
+
+    #[test]
+    fn effects_read_back_unchanged() {
+        let mut effects = Effects::new(PlaypalLayout::Hexen);
+        effects.output = Some("playpal.wad".to_string());
+        let settings = effects.settings.entry(Effect::Poison).or_default();
+        settings.default.first = Some(End::Target { color: [1, 2, 3], amount: 0.25 });
+        settings.default.last = Some(End::Derived);
+        settings.ranges.insert(
+            "Green".to_string(),
+            EffectFields {
+                curve: Some(EffectCurve::Gamma { exponent: 2f32 }),
+                interpolation: Some(Interpolation::Oklch { hue: HuePath::Longer }),
+                ..Default::default()
+            },
+        );
+        let edit = PaletteEdit {
+            palette: "hexen.png".to_string(),
+            ranges: Some("hexen.ranges".to_string()),
+            output: None,
+            steps: vec![],
+            effects: Some(effects),
+        };
+        let path = std::env::temp_dir().join(format!("palettecore-effects-{}.ron", std::process::id()));
+        edit.save(&path).unwrap();
+        let source = fs::read_to_string(&path).unwrap();
+        let loaded = PaletteEdit::load(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(!source.contains("Some("), "{source}");
         assert_eq!(loaded.unwrap(), edit);
     }
 }
