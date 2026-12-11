@@ -8,6 +8,7 @@ use pal_fade::colormap::{Cell, FADE_ROWS};
 use crate::document::Loaded;
 
 const STOP_COLOR: Color32 = Color32::from_rgb(240, 170, 60);
+const FOG_COLOR: Color32 = Color32::from_rgb(120, 170, 230);
 const INHERITED_STOP_COLOR: Color32 = Color32::from_gray(140);
 const GRID_COLOR: Color32 = Color32::from_gray(55);
 const LABEL_COLOR: Color32 = Color32::from_gray(150);
@@ -35,7 +36,8 @@ pub struct ChartResponse {
 }
 
 /// Draws the chart of `range` (a position in `loaded.names`) in the rest
-/// of `ui`; `highlighted` is a palette index drawn above the others
+/// of `ui`; `highlighted` is a palette index drawn above the others, `fog`
+/// the range's fog start and end rows, marked when given
 pub fn show_chart(
     ui: &mut egui::Ui,
     loaded: &Loaded,
@@ -43,6 +45,7 @@ pub fn show_chart(
     range: usize,
     stops: &[StopLine],
     highlighted: Option<usize>,
+    fog: Option<(usize, usize)>,
 ) -> ChartResponse {
     let mut result = ChartResponse::default();
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -75,6 +78,15 @@ pub fn show_chart(
     }
     for row in (0..FADE_ROWS).step_by(4).chain([FADE_ROWS - 1]) {
         painter.text(Pos2::new(get_x(row), plot.bottom() + 3f32), Align2::CENTER_TOP, row.to_string(), font.clone(), LABEL_COLOR);
+    }
+
+    if let Some((start, end)) = fog {
+        for (row, label) in [(start, "fog from"), (end, "fog full")] {
+            let x = get_x(row);
+            let ends = [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())];
+            painter.extend(Shape::dashed_line(&ends, Stroke::new(1.5f32, FOG_COLOR), 6f32, 4f32));
+            painter.text(Pos2::new(x + 3f32, plot.top()), Align2::LEFT_TOP, label, font.clone(), FOG_COLOR);
+        }
     }
 
     let pointer = response.hover_pos();

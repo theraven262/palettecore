@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use indexmap::IndexMap;
+use palettecore::color::OklchColor;
 use palettecore::color_palette::{Palette, PaletteIndex, PaletteRangeName, RangeId};
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +58,44 @@ pub struct Stop {
     pub to: StopTarget,
 }
 
+/// How the fog thickens between its start and end rows, from 0 to 1
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum FogCurve {
+    Linear,
+    /// The position between start and end raised to `exponent`: below 1
+    /// thickens quickly at first, above 1 slowly
+    Gamma { exponent: f32 },
+}
+
+impl FogCurve {
+    /// The share of the fog color at `position` (0 at the start row, 1 at
+    /// the end row)
+    pub fn get_amount(&self, position: f32) -> f32 {
+        let position = position.clamp(0f32, 1f32);
+        match self {
+            FogCurve::Linear => position,
+            FogCurve::Gamma { exponent } => position.powf(*exponent),
+        }
+    }
+}
+
+/// Fog: from row `start` on, the colormap's colors mix towards `color`
+/// until they reach it at row `end`, each then the nearest color of the
+/// whole palette
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum FogSetting {
+    /// No fog, as for colors of lights that shine through it
+    Off,
+    Fog {
+        color: OklchColor,
+        start: usize,
+        end: usize,
+        curve: FogCurve,
+    },
+}
+
 /// Settings of one range, or the defaults of every range; a setting left
 /// out comes from the defaults, and from the built-in value when the
 /// defaults leave it out too
@@ -75,6 +114,9 @@ pub struct RangeFade {
     /// taken from. Built in: the range itself
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub invuln_range: Option<String>,
+    /// Applies only to the fog map (`fog_output`). Built in: Off
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
+    pub fog: Option<FogSetting>,
 }
 
 /// The contents of a `.fade` file. Paths are relative to the file
@@ -90,6 +132,9 @@ pub struct FadeSettings {
     /// Where the colormap is written
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub output: Option<String>,
+    /// Where the colormap with fog is written, as Hexen's FOGMAP
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
+    pub fog_output: Option<String>,
     #[serde(default, skip_serializing_if = "RangeFade::is_empty")]
     pub default: RangeFade,
     /// Settings of single ranges, by range name, overriding the defaults
@@ -125,9 +170,34 @@ pub enum ResolvedTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedFade {
     pub falloff: Falloff,
+    /// None where the range has no fog
+    pub fog: Option<ResolvedFog>,
     /// Lowest first
     pub stops: Vec<(f32, ResolvedTarget)>,
     pub invuln_range: RangeId,
+}
+
+/// The fog of one range
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedFog {
+    pub color: OklchColor,
+    pub start: usize,
+    pub end: usize,
+    pub curve: FogCurve,
+}
+
+impl ResolvedFog {
+    /// The share of the fog color in `row`: none before the start row, all
+    /// from the end row on
+    pub fn get_amount(&self, row: usize) -> f32 {
+        match (row < self.start, row >= self.end) {
+            (true, _) => 0f32,
+            (false, true) => 1f32,
+            (false, false) => self
+                .curve
+                .get_amount((row - self.start) as f32 / (self.end - self.start) as f32),
+        }
+    }
 }
 
 impl ResolvedFade {
@@ -201,6 +271,15 @@ impl FadeSettings {
                         .and_then(|fade| fade.invuln_range)
                         .or(default.invuln_range)
                         .unwrap_or(range),
+                    fog: match own.and_then(|fade| fade.fog).or(default.fog) {
+                        Some(FogSetting::Fog { color, start, end, curve }) => Some(ResolvedFog {
+                            color,
+                            start,
+                            end,
+                            curve,
+                        }),
+                        Some(FogSetting::Off) | None => None,
+                    },
                 };
                 (range, fade)
             })
@@ -212,6 +291,7 @@ impl FadeSettings {
 /// One `RangeFade` with its names and indices checked
 struct Checked {
     falloff: Option<Falloff>,
+    fog: Option<FogSetting>,
     stops: Option<Vec<(f32, ResolvedTarget)>>,
     invuln_range: Option<RangeId>,
 }
@@ -270,8 +350,27 @@ impl Checked {
         {
             problems.push(format!("{place}: falloff exponent {exponent} is not above 0"));
         }
+        if let Some(FogSetting::Fog { color, start, end, curve }) = fade.fog {
+            if end >= crate::colormap::FADE_ROWS || start > end {
+                problems.push(format!(
+                    "{place}: fog from row {start} to row {end}: rows go from 0 to {}, start no later than end",
+                    crate::colormap::FADE_ROWS - 1
+                ));
+            }
+            if !(0f32..=1f32).contains(&color.l) || color.c < 0f32 || !color.h.is_finite() {
+                problems.push(format!(
+                    "{place}: fog color needs l from 0 to 1, c of 0 or more and a hue, not {color:?}"
+                ));
+            }
+            if let FogCurve::Gamma { exponent } = curve
+                && exponent <= 0f32
+            {
+                problems.push(format!("{place}: fog curve exponent {exponent} is not above 0"));
+            }
+        }
         Checked {
             falloff: fade.falloff,
+            fog: fade.fog,
             stops,
             invuln_range,
         }
@@ -289,9 +388,11 @@ mod tests {
                 palette: "../palettes/doom.png",
                 definitions: "doom.ranges",
                 default: (falloff: Light(exponent: 0.45), invuln_range: "Grayscale"),
+                fog_output: "fogmap.png",
                 ranges: {
                     "Red": (stops: [(at: 35, to: Range("DullRed")), (at: 5, to: Index(0))]),
-                    "Blue": (falloff: Fullbright),
+                    "Blue": (falloff: Fullbright, fog: Off),
+                    "Gold": (fog: Fog(color: (l: 0.7, c: 0.05, h: 90), start: 4, end: 28, curve: Gamma(exponent: 0.5))),
                 },
             )"#,
         )
@@ -299,7 +400,7 @@ mod tests {
         let source = settings.create_source().unwrap();
         assert!(!source.contains("Some("), "{source}");
         assert!(source.contains(r#"palette: "../palettes/doom.png""#), "{source}");
-        assert!(!source.contains("output"), "{source}");
+        assert!(!source.contains("\n    output:"), "{source}");
         assert_eq!(FadeSettings::read(&source).unwrap(), settings);
         assert_eq!(FadeSettings::default().create_source().unwrap(), "()\n");
     }

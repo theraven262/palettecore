@@ -1,10 +1,12 @@
 //! Views shared by the palettecore GUIs: palette grids, swatches with their
-//! numbers, zoomable images, undo history and watched files
+//! numbers, zoomable images, an Oklch color picker, undo history and
+//! watched files
 
 mod files;
 mod grid;
 mod history;
 mod image_view;
+mod oklch;
 mod paths;
 mod rows;
 mod swatch;
@@ -13,6 +15,7 @@ mod watched;
 pub use files::{IMAGE_EXTENSIONS, LoadedFile, PreviewFiles};
 pub use grid::{COLUMNS, PaletteGrid, show_palette_grid};
 pub use history::History;
+pub use oklch::{edit_oklch, get_oklch_color32};
 pub use paths::get_relative;
 pub use image_view::{ImageGroup, ImageHover, ImageLayer, ImageView, ImageViewResponse};
 pub use rows::show_fixed_rows;

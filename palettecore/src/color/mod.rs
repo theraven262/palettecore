@@ -1,5 +1,6 @@
 use image::Rgba;
-use palette::{Clamp, IntoColor, Okhsla, Okhsva, Oklaba, Oklcha, Srgba, convert::FromColorUnclamped};
+use palette::{Clamp, IntoColor, Mix, Okhsla, Okhsva, Oklaba, Oklcha, Srgba, convert::FromColorUnclamped};
+use serde::{Deserialize, Serialize};
 
 mod lightness;
 
@@ -88,5 +89,76 @@ impl ConvertibleColor {
     pub fn set_alpha(mut self, value: &f32) -> Self {
         self.inner.alpha = *value;
         self
+    }
+
+    /// The color `amount` of the way towards `other` in Oklab, from 0
+    /// (this color) to 1 (`other`)
+    pub fn mix(&self, other: &ConvertibleColor, amount: f32) -> ConvertibleColor {
+        ConvertibleColor {
+            inner: self.inner.mix(other.inner, amount),
+        }
+    }
+
+    /// Whether the color lies inside sRGB, within rounding
+    pub fn is_in_gamut(&self) -> bool {
+        let srgb = Srgba::from_color_unclamped(self.inner);
+        let tolerance = 0.5f32 / 255f32;
+        [srgb.red, srgb.green, srgb.blue]
+            .iter()
+            .all(|component| (-tolerance..=1f32 + tolerance).contains(component))
+    }
+}
+
+/// A color as people pick it: Oklch lightness `l` (0 to 1), chroma `c` (0
+/// and up, about 0.37 at most inside sRGB) and hue `h` in degrees
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OklchColor {
+    pub l: f32,
+    pub c: f32,
+    pub h: f32,
+}
+
+impl From<OklchColor> for ConvertibleColor {
+    fn from(color: OklchColor) -> Self {
+        ConvertibleColor::from(Oklcha::new(color.l, color.c, color.h, 1f32))
+    }
+}
+
+impl From<ConvertibleColor> for OklchColor {
+    fn from(color: ConvertibleColor) -> Self {
+        let oklch = Oklcha::from_color_unclamped(color.inner);
+        OklchColor {
+            l: oklch.l,
+            c: oklch.chroma,
+            h: oklch.hue.into_positive_degrees(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oklch_colors_convert_both_ways() {
+        let gray = ConvertibleColor::from(OklchColor { l: 0.6, c: 0f32, h: 0f32 });
+        let [red, green, blue, _] = gray.get_rgba8();
+        assert!(red == green && green == blue, "{red} {green} {blue}");
+        let color = OklchColor { l: 0.7, c: 0.1, h: 250f32 };
+        let back = OklchColor::from(ConvertibleColor::from(color));
+        assert!((back.l - 0.7).abs() < 1e-4 && (back.c - 0.1).abs() < 1e-4 && (back.h - 250f32).abs() < 1e-2, "{back:?}");
+        assert!(ConvertibleColor::from(color).is_in_gamut());
+        assert!(!ConvertibleColor::from(OklchColor { l: 0.5, c: 0.4, h: 140f32 }).is_in_gamut());
+    }
+
+    #[test]
+    fn mixing_goes_from_one_color_to_the_other() {
+        let black = ConvertibleColor::from_rgba8([0, 0, 0, 255]);
+        let white = ConvertibleColor::from_rgba8([255, 255, 255, 255]);
+        assert_eq!(black.mix(&white, 0f32).get_rgba8(), [0, 0, 0, 255]);
+        assert_eq!(black.mix(&white, 1f32).get_rgba8(), [255, 255, 255, 255]);
+        let middle = black.mix(&white, 0.5f32);
+        assert!((middle.inner.l - 0.5f32).abs() < 1e-3);
     }
 }

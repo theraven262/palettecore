@@ -18,6 +18,7 @@ pub struct Document {
     pub palette: Option<PathBuf>,
     pub definitions: Option<PathBuf>,
     pub output: Option<PathBuf>,
+    pub fog_output: Option<PathBuf>,
     pub default: RangeFade,
     pub ranges: IndexMap<String, RangeFade>,
 }
@@ -30,6 +31,7 @@ impl Document {
             palette: join(settings.palette),
             definitions: join(settings.definitions),
             output: join(settings.output),
+            fog_output: join(settings.fog_output),
             default: settings.default,
             ranges: settings.ranges,
         }
@@ -42,6 +44,7 @@ impl Document {
             palette: relative(&self.palette),
             definitions: relative(&self.definitions),
             output: relative(&self.output),
+            fog_output: relative(&self.fog_output),
             default: self.default.clone(),
             ranges: self.ranges.clone(),
         }

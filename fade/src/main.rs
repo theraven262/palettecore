@@ -23,6 +23,10 @@ struct Args {
     /// Where the colormap is written, instead of the settings' output
     #[arg(short)]
     savename: Option<PathBuf>,
+    /// Where the colormap with fog is written, instead of the settings'
+    /// fog_output
+    #[arg(long)]
+    fog_output: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -80,6 +84,21 @@ fn run(args: Args) -> Result<(), Vec<String>> {
         let file = settings_path.display();
         problems.into_iter().map(|problem| format!("{file}: {problem}")).collect::<Vec<_>>()
     })?;
-    let colormap = colormap::create_colormap(&palette, &fades).map_err(failed)?;
-    palette.save_image(&colormap, &output).map_err(failed)
+    let fog_output = args
+        .fog_output
+        .or_else(|| settings.fog_output.as_ref().map(|path| directory.join(path)));
+    let colormap = colormap::create_colormap(&palette, &fades, false).map_err(failed)?;
+    palette.save_image(&colormap, &output).map_err(failed)?;
+    match fog_output {
+        Some(fog_output) => {
+            let fog_map = colormap::create_colormap(&palette, &fades, true).map_err(failed)?;
+            palette.save_image(&fog_map, &fog_output).map_err(failed)
+        }
+        None => {
+            if fades.values().any(|fade| fade.fog.is_some()) {
+                eprintln!("pal-fade: the settings have fog but no fog output, so no fog map is written");
+            }
+            Ok(())
+        }
+    }
 }

@@ -1,7 +1,10 @@
 //! The list of ranges and the editor of the selected range's settings
 
 use eframe::egui::{self, Color32, ComboBox, DragValue, RichText, Sense, Vec2};
-use pal_fade::settings::{Falloff, RangeFade, Stop, StopTarget};
+use pal_fade::colormap::FADE_ROWS;
+use pal_fade::settings::{Falloff, FogCurve, FogSetting, RangeFade, Stop, StopTarget};
+use palettecore::color::OklchColor;
+use palettecore_widgets::edit_oklch;
 
 use crate::document::{Document, Loaded};
 
@@ -73,6 +76,9 @@ fn describe_own(fade: &RangeFade) -> String {
     }
     if let Some(range) = &fade.invuln_range {
         parts.push(format!("invulnerability: {range}"));
+    }
+    if let Some(fog) = &fade.fog {
+        parts.push(format!("fog: {}", describe_fog(fog)));
     }
     parts.join("\n")
 }
@@ -166,9 +172,83 @@ pub fn show_entry(ui: &mut egui::Ui, document: &mut Document, selected: Option<&
         ui.weak(format!("{source}: inverts into {range}"));
     });
 
+    ui.add_space(6f32);
+
+    let inherited_fog = inherited.fog.unwrap_or(FogSetting::Off);
+    show_field(ui, "Fog", own_label, &mut fade.fog, inherited_fog, edit_fog).unwrap_or_else(|| {
+        ui.weak(format!("{source}: {}", describe_fog(&inherited_fog)));
+    });
+
     if fade != original {
         document.set_fade(selected, fade, &loaded.names);
     }
+}
+
+pub fn describe_fog(fog: &FogSetting) -> String {
+    match fog {
+        FogSetting::Off => "off".to_string(),
+        FogSetting::Fog { color, start, end, curve } => {
+            let curve = match curve {
+                FogCurve::Linear => "linear".to_string(),
+                FogCurve::Gamma { exponent } => format!("gamma {exponent}"),
+            };
+            format!(
+                "oklch({:.2} {:.3} {:.0}) from row {start} to row {end}, {curve}",
+                color.l, color.c, color.h
+            )
+        }
+    }
+}
+
+/// Off, or the fog's color, rows and curve; the fog shows in the fog map
+fn edit_fog(ui: &mut egui::Ui, fog: &mut FogSetting) {
+    let is_on = matches!(fog, FogSetting::Fog { .. });
+    ui.horizontal(|ui| {
+        if ui.selectable_label(!is_on, "Off").on_hover_text("no fog, as for colors of lights").clicked() {
+            *fog = FogSetting::Off;
+        }
+        if ui.selectable_label(is_on, "Fog").clicked() && !is_on {
+            *fog = FogSetting::Fog {
+                color: OklchColor { l: 0.6, c: 0f32, h: 0f32 },
+                start: 8,
+                end: FADE_ROWS - 1,
+                curve: FogCurve::Linear,
+            };
+        }
+    });
+    let FogSetting::Fog { color, start, end, curve } = fog else {
+        return;
+    };
+    edit_oklch(ui, color);
+    ui.horizontal(|ui| {
+        ui.label("from row");
+        ui.add(DragValue::new(start).range(0..=*end))
+            .on_hover_text("the last row without fog");
+        ui.label("to row");
+        ui.add(DragValue::new(end).range(*start..=FADE_ROWS - 1))
+            .on_hover_text("the first row entirely of the fog color");
+    });
+    ui.horizontal(|ui| {
+        let is_gamma = matches!(curve, FogCurve::Gamma { .. });
+        ComboBox::from_id_salt("fog curve")
+            .selected_text(if is_gamma { "Gamma" } else { "Linear" })
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(!is_gamma, "Linear").on_hover_text("thickens evenly").clicked() {
+                    *curve = FogCurve::Linear;
+                }
+                if ui
+                    .selectable_label(is_gamma, "Gamma")
+                    .on_hover_text("below 1 thickens quickly at first, above 1 slowly")
+                    .clicked()
+                    && !is_gamma
+                {
+                    *curve = FogCurve::Gamma { exponent: 0.5 };
+                }
+            });
+        if let FogCurve::Gamma { exponent } = curve {
+            ui.add(DragValue::new(exponent).speed(0.005).range(0.01..=10f32).prefix("exponent "));
+        }
+    });
 }
 
 /// A setting with a checkbox that makes it the entry's own, starting from

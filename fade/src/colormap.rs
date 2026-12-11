@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use palettecore::color_palette::{IndexedImage, Palette, PaletteError, PaletteIndex, Pixel, RangeId};
 
+use palettecore::color::ConvertibleColor;
+
 use crate::settings::{ResolvedFade, ResolvedTarget};
 
 /// Rows from full brightness towards darkness
@@ -23,27 +25,59 @@ pub struct Cell {
     /// row gives an index directly
     pub range: Option<RangeId>,
     pub index: PaletteIndex,
+    /// In a fog map, the share of the fog color mixed in and the index
+    /// before; None where there is no fog
+    pub fog: Option<(f32, PaletteIndex)>,
 }
 
 /// Every cell of a Doom-style colormap, row by row: one column per palette
 /// index and `ROWS` rows. `fades` holds the settings of every range of
-/// `palette`
-pub fn create_cells(palette: &Palette, fades: &HashMap<RangeId, ResolvedFade>) -> Vec<Cell> {
+/// `palette`; with `fog`, the cells of a fog map
+pub fn create_cells(palette: &Palette, fades: &HashMap<RangeId, ResolvedFade>, fog: bool) -> Vec<Cell> {
     let own = palette.create_own_indexed_image();
     let pixels = own.get_pixels();
     (0..ROWS)
-        .flat_map(|row| pixels.iter().map(move |pixel| create_cell(palette, &fades[&pixel.get_range()], pixel, row)))
+        .flat_map(|row| {
+            pixels.iter().map(move |pixel| {
+                let fade = &fades[&pixel.get_range()];
+                let cell = create_cell(palette, fade, pixel, row);
+                match fog {
+                    true => apply_fog(palette, fade, cell, row),
+                    false => cell,
+                }
+            })
+        })
         .collect()
 }
 
+/// The cell as fog changes it: from the fog's start row on, its color mixed
+/// towards the fog color and replaced by the nearest color of the whole
+/// palette. The invulnerability row and the last row have no fog
+pub fn apply_fog(palette: &Palette, fade: &ResolvedFade, cell: Cell, row: usize) -> Cell {
+    let Some(fog) = fade.fog.filter(|_| row < FADE_ROWS) else {
+        return cell;
+    };
+    let amount = fog.get_amount(row);
+    if amount <= 0f32 {
+        return cell;
+    }
+    let mixed = palette.get_color(cell.index).mix(&ConvertibleColor::from(fog.color), amount);
+    Cell {
+        index: palette.quantise(mixed),
+        fog: Some((amount, cell.index)),
+        ..cell
+    }
+}
+
 /// What `pixel`, a color of the palette as `create_own_indexed_image` gives
-/// it, becomes in `row`; `fade` holds the settings of its range
+/// it, becomes in `row` without fog; `fade` holds the settings of its range
 pub fn create_cell(palette: &Palette, fade: &ResolvedFade, pixel: &Pixel, row: usize) -> Cell {
     let quantise = |range: RangeId, lightness: f32, stop| Cell {
         lightness,
         stop,
         range: Some(range),
         index: get_quantised(palette, pixel, range, lightness),
+        fog: None,
     };
     match row {
         0..FADE_ROWS => {
@@ -54,6 +88,7 @@ pub fn create_cell(palette: &Palette, fade: &ResolvedFade, pixel: &Pixel, row: u
                     stop: Some((at, ResolvedTarget::Index(index))),
                     range: None,
                     index,
+                    fog: None,
                 },
                 Some((at, ResolvedTarget::Range(range))) => {
                     quantise(range, lightness, Some((at, ResolvedTarget::Range(range))))
@@ -68,17 +103,19 @@ pub fn create_cell(palette: &Palette, fade: &ResolvedFade, pixel: &Pixel, row: u
             stop: None,
             range: None,
             index: PaletteIndex::default(),
+            fog: None,
         },
     }
 }
 
-/// The colormap as an image of palette indices
+/// The colormap as an image of palette indices; with `fog`, the fog map
 pub fn create_colormap(
     palette: &Palette,
     fades: &HashMap<RangeId, ResolvedFade>,
+    fog: bool,
 ) -> Result<IndexedImage, PaletteError> {
     let indices: Vec<Option<PaletteIndex>> =
-        create_cells(palette, fades).iter().map(|cell| Some(cell.index)).collect();
+        create_cells(palette, fades, fog).iter().map(|cell| Some(cell.index)).collect();
     palette.create_indexed_image(palette.len(), ROWS, &indices)
 }
 
@@ -131,7 +168,7 @@ mod tests {
 
     fn get_rows(palette: &Palette, source: &str) -> Vec<Vec<usize>> {
         let fades = FadeSettings::read(source).unwrap().resolve(palette).unwrap();
-        let indices = create_colormap(palette, &fades).unwrap().get_indices();
+        let indices = create_colormap(palette, &fades, false).unwrap().get_indices();
         indices.chunks(8).map(|row| row.iter().map(|index| index.get_position()).collect()).collect()
     }
 
@@ -245,5 +282,57 @@ mod tests {
             assert!(row[4..].iter().all(|index| *index < 4), "{row:?}");
         }
         assert!(rows[FADE_ROWS][4..].iter().all(|index| *index < 4));
+    }
+
+    #[test]
+    fn fog_mixes_colors_from_its_start_row_on() {
+        let palette = create_palette();
+        let source = r#"(
+            default: (fog: Fog(color: (l: 0.5, c: 0.15, h: 25), start: 10, end: 20, curve: Linear)),
+            ranges: {"Gray": (fog: Off)},
+        )"#;
+        let fades = FadeSettings::read(source).unwrap().resolve(&palette).unwrap();
+        let plain = create_cells(&palette, &fades, false);
+        let fogged = create_cells(&palette, &fades, true);
+        let get = |cells: &[Cell], row: usize, index: usize| cells[row * 8 + index];
+        // Before the start row and in the gray range, nothing changes
+        for row in 0..=10 {
+            for index in 0..8 {
+                assert_eq!(get(&fogged, row, index).index, get(&plain, row, index).index);
+            }
+        }
+        for row in 0..ROWS {
+            for index in 0..4 {
+                assert_eq!(get(&fogged, row, index), get(&plain, row, index), "row {row}");
+            }
+        }
+        // From the end row on, every red is the color nearest to the fog
+        let nearest = palette.quantise(ConvertibleColor::from(palettecore::color::OklchColor { l: 0.5, c: 0.15, h: 25f32 }));
+        for row in 20..FADE_ROWS {
+            for index in 4..8 {
+                let cell = get(&fogged, row, index);
+                assert_eq!(cell.index, nearest, "row {row}");
+                assert_eq!(cell.fog.map(|(amount, _)| amount), Some(1f32));
+            }
+        }
+        assert_eq!(get(&fogged, 15, 4).fog.map(|(amount, _)| amount), Some(0.5f32));
+        // The invulnerability and last rows have no fog
+        for row in [INVULN_ROW, ROWS - 1] {
+            for index in 0..8 {
+                assert_eq!(get(&fogged, row, index), get(&plain, row, index));
+            }
+        }
+    }
+
+    #[test]
+    fn bad_fog_is_reported() {
+        let palette = create_palette();
+        let problems = FadeSettings::read(
+            r#"(default: (fog: Fog(color: (l: 2, c: 0.1, h: 0), start: 20, end: 10, curve: Gamma(exponent: 0))))"#,
+        )
+        .unwrap()
+        .resolve(&palette)
+        .unwrap_err();
+        assert_eq!(problems.len(), 3, "{problems:?}");
     }
 }

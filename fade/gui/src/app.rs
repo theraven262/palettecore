@@ -100,6 +100,8 @@ pub struct App {
     charted: Option<String>,
     /// The column (palette index) and row under the pointer last frame
     hovered: Option<(usize, usize)>,
+    /// Whether the views show the fog map rather than the colormap
+    show_fog: bool,
     preview: Preview,
     show_preview: bool,
     /// The palette index and row under the pointer in the preview
@@ -134,6 +136,7 @@ impl App {
             selected: None,
             charted: None,
             hovered: None,
+            show_fog: false,
             preview: Preview::new(),
             show_preview: !remembered.captures.is_empty() || !remembered.textures.is_empty(),
             preview_hovered: None,
@@ -208,7 +211,7 @@ impl App {
         };
         self.fades = self.document.create_settings(Path::new("")).resolve(&loaded.palette);
         self.cells = match &self.fades {
-            Ok(fades) => create_cells(&loaded.palette, fades),
+            Ok(fades) => create_cells(&loaded.palette, fades, self.show_fog),
             Err(_) => vec![],
         };
     }
@@ -275,11 +278,15 @@ impl App {
         }
     }
 
-    /// Writes the colormap as a PNG
+    /// Asks where the fog map goes
+    fn choose_fog_output(&mut self) {
+        if let Some(path) = choose_path(self.document.fog_output.as_deref(), "image", &["png"]) {
+            self.document.fog_output = Some(path);
+        }
+    }
+
+    /// Writes the colormap, and the fog map when it has a file, as PNGs
     fn export(&mut self, choose: bool) {
-        let (Some(loaded), Ok(fades)) = (&self.loaded, &self.fades) else {
-            return;
-        };
         let path = match (&self.document.output, choose) {
             (Some(path), false) => path.clone(),
             (current, _) => match choose_path(current.as_deref(), "image", &["png"]) {
@@ -287,17 +294,29 @@ impl App {
                 None => return,
             },
         };
-        let absolute = |path: &Path| std::path::absolute(path).ok();
-        if self.document.palette.as_deref().is_some_and(|palette| absolute(palette) == absolute(&path)) {
-            self.exported = Some(Err("the colormap would replace the palette; choose another file".to_string()));
+        self.document.output = Some(path.clone());
+        let (Some(loaded), Ok(fades)) = (&self.loaded, &self.fades) else {
             return;
+        };
+        let absolute = |path: &Path| std::path::absolute(path).ok();
+        let mut written = vec![];
+        for (path, fog) in [(Some(path), false), (self.document.fog_output.clone(), true)] {
+            let Some(path) = path else {
+                continue;
+            };
+            if self.document.palette.as_deref().is_some_and(|palette| absolute(palette) == absolute(&path)) {
+                self.exported = Some(Err(format!("{} would replace the palette; choose another file", path.display())));
+                return;
+            }
+            let saved = create_colormap(&loaded.palette, fades, fog)
+                .and_then(|colormap| loaded.palette.save_image(&colormap, &path));
+            if let Err(error) = saved {
+                self.exported = Some(Err(error.to_string()));
+                return;
+            }
+            written.push(path.display().to_string());
         }
-        let saved = create_colormap(&loaded.palette, fades).and_then(|colormap| loaded.palette.save_image(&colormap, &path));
-        self.exported = Some(match saved {
-            Ok(()) => Ok(format!("exported to {}", path.display())),
-            Err(error) => Err(error.to_string()),
-        });
-        self.document.output = Some(path);
+        self.exported = Some(Ok(format!("exported to {}", written.join(" and "))));
     }
 
     fn apply_history(&mut self, redo: bool) {
@@ -437,6 +456,22 @@ impl App {
             if self.document.output.is_some() && ui.add_enabled(ready, egui::Button::new("Export as…")).clicked() {
                 self.export(true);
             }
+            let fog_label = match &self.document.fog_output {
+                Some(path) => format!("Fog map: {}", get_file_name(Some(path))),
+                None => "Fog map…".to_string(),
+            };
+            if ui
+                .button(fog_label)
+                .on_hover_text("where Export also writes the colormap with fog, as Hexen's FOGMAP")
+                .clicked()
+            {
+                self.choose_fog_output();
+            }
+            if self.document.fog_output.is_some()
+                && ui.small_button("✕").on_hover_text("write no fog map").clicked()
+            {
+                self.document.fog_output = None;
+            }
             ui.separator();
             if ui
                 .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
@@ -453,6 +488,13 @@ impl App {
                 self.apply_history(true);
             }
             ui.separator();
+            if ui
+                .checkbox(&mut self.show_fog, "Fog map")
+                .on_hover_text("show the colormap with fog in the chart, the colormap and the previews")
+                .changed()
+            {
+                self.update();
+            }
             ui.checkbox(&mut self.show_preview, "Preview")
                 .on_hover_text("captures of a scene and textures with the colormap");
         });
@@ -512,6 +554,10 @@ impl App {
                 }
                 INVULN_ROW => format!("row {row}, invulnerability: inverted to lightness {:.1}", cell.lightness),
                 _ => format!("row {row}: always index 0"),
+            };
+            let how = match cell.fog {
+                Some((amount, before)) => format!("{how}; fog {:.0}% over index {}", amount * 100f32, before.get_position()),
+                None => how,
             };
             ui.label(how);
             let result = cell.index.get_position();
@@ -587,7 +633,11 @@ impl App {
         ui.separator();
         if let Some(range) = charted {
             let highlighted = shown.map(|(column, _)| column);
-            let response = crate::chart::show_chart(ui, loaded, &self.cells, range, &stops, highlighted);
+            let fog = match (&self.fades, self.show_fog) {
+                (Ok(fades), true) => fades[&loaded.ids[range]].fog.map(|fog| (fog.start, fog.end)),
+                _ => None,
+            };
+            let response = crate::chart::show_chart(ui, loaded, &self.cells, range, &stops, highlighted, fog);
             hovered = hovered.or(response.hovered);
             moved = response.moved;
         }
