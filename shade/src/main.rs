@@ -7,6 +7,7 @@ mod chart;
 mod effects;
 mod grid;
 mod model;
+mod player;
 mod preview;
 mod steps;
 mod strips;

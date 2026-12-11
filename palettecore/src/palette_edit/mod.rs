@@ -15,12 +15,14 @@ use crate::color_palette::RangeDefinition;
 
 mod effects;
 mod output;
+mod playback;
 mod preview;
 
 pub use effects::{
     Effect, EffectCurve, EffectFields, EffectGroup, EffectSettings, Effects, End, HuePath, Interpolation, PlaypalLayout,
     ResolvedEffect, Target, create_effect_palette, create_playpal,
 };
+pub use playback::{Animation, LEAD_TICS, TICS_PER_SECOND};
 pub use output::{PaletteFormat, save_colors, save_playpal};
 pub use preview::{IndexSource, PreviewImage, read_preview_image};
 

@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
 use palettecore_widgets::{History, Watched, get_modified, get_relative, show_fixed_rows};
 
 use crate::effects::EffectsAction;
+use crate::player::Player;
 use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
 use crate::preview::{Preview, read_image};
 
@@ -79,8 +80,8 @@ impl Pending {
 }
 
 /// What the colors shown depend on besides the edits: mode, view,
-/// selected step and PLAYPAL palette
-type Shown = (Mode, View, Option<usize>, usize);
+/// selected step, and the PLAYPAL palette chosen and played
+type Shown = (Mode, View, Option<usize>, usize, Option<usize>);
 
 /// What undo restores
 #[derive(Clone, PartialEq)]
@@ -99,6 +100,7 @@ pub struct App {
     output: Option<PathBuf>,
     /// Where the PLAYPAL is exported
     playpal_output: Option<PathBuf>,
+    player: Player,
     /// The texture or screenshot previewed
     preview: Preview,
     show_preview: bool,
@@ -143,6 +145,7 @@ impl App {
             edit: Watched::default(),
             output: None,
             playpal_output: None,
+            player: Player::new(),
             preview: Preview::new(),
             show_preview: !previews.is_empty(),
             hovered_in_preview: false,
@@ -918,7 +921,8 @@ impl App {
     }
 
     fn get_shown(&self) -> Shown {
-        (self.model.mode, self.model.view, self.model.selected_step, self.model.shown_palette)
+        let model = &self.model;
+        (model.mode, model.view, model.selected_step, model.shown_palette, model.played_palette)
     }
 
     /// Asks what to do with unsaved edits before closing or replacing them
@@ -1034,7 +1038,7 @@ impl eframe::App for App {
             let action = egui::Panel::right("effects")
                 .resizable(true)
                 .default_size(380f32)
-                .show(ui, |ui| crate::effects::show_effects(ui, &mut self.model, output.as_deref()))
+                .show(ui, |ui| crate::effects::show_effects(ui, &mut self.model, &mut self.player, output.as_deref()))
                 .inner;
             match action {
                 Some(EffectsAction::Export(choose)) => self.export_playpal(choose),

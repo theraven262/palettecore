@@ -12,6 +12,7 @@ use palettecore_widgets::edit_oklch_rgb8;
 
 use crate::app::ERROR_COLOR;
 use crate::model::Model;
+use crate::player::{Player, show_player};
 
 /// What the panel asks the window to do
 pub enum EffectsAction {
@@ -19,9 +20,15 @@ pub enum EffectsAction {
     Export(bool),
 }
 
-pub fn show_effects(ui: &mut egui::Ui, model: &mut Model, output: Option<&Path>) -> Option<EffectsAction> {
+pub fn show_effects(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    player: &mut Player,
+    output: Option<&Path>,
+) -> Option<EffectsAction> {
     show_layout(ui, model);
     let Some(effects) = &model.effects else {
+        model.played_palette = None;
         ui.weak("Choose a layout to make the extra palettes of a PLAYPAL, which the game shows for pain, pickups and powerups.");
         return None;
     };
@@ -39,6 +46,9 @@ pub fn show_effects(ui: &mut egui::Ui, model: &mut Model, output: Option<&Path>)
         );
     }
     let action = show_export(ui, output);
+    ui.separator();
+    show_player(ui, player, layout);
+    model.played_palette = player.get_palette();
     ui.separator();
     show_list(ui, model, layout);
     ui.separator();

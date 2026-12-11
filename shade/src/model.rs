@@ -111,6 +111,8 @@ pub struct Model {
     pub effects: Option<Effects>,
     /// The PLAYPAL palette shown in the effects mode; 0 is the result
     pub shown_palette: usize,
+    /// The palette the animation player shows instead, while it shows one
+    pub played_palette: Option<usize>,
     pub selected_effect: Option<Effect>,
     /// Editing the selected range's settings of the effect rather than the
     /// defaults
@@ -142,6 +144,7 @@ impl Model {
             dim_extensions: false,
             effects: None,
             shown_palette: 0,
+            played_palette: None,
             selected_effect: None,
             edit_range_effect: false,
             effect_problems: vec![],
@@ -194,7 +197,8 @@ impl Model {
     /// an effect's
     fn get_effect_palette(&self, result: &[ConvertibleColor]) -> Option<Vec<ConvertibleColor>> {
         let effects = self.effects.as_ref()?;
-        let (group, position) = effects.layout.get_palette_effect(self.shown_palette)?;
+        let palette = self.played_palette.unwrap_or(self.shown_palette);
+        let (group, position) = effects.layout.get_palette_effect(palette)?;
         let colors = create_effect_palette(&Model::get_rgb8(result), &self.definitions, effects, group, position);
         Some(colors.iter().map(|[red, green, blue]| ConvertibleColor::from_rgba8([*red, *green, *blue, 255])).collect())
     }
