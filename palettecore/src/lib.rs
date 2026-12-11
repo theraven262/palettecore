@@ -6,5 +6,6 @@ pub mod indexed_image;
 mod loaded_image;
 pub mod palette_edit;
 mod placement;
+pub mod wad;
 
 pub use loaded_image::LoadedImage;

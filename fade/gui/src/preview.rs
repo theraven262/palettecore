@@ -5,6 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Color32};
+use pal_fade::capture::decode;
 use pal_fade::colormap::{Cell, FADE_ROWS, INVULN_ROW, ROWS};
 use palettecore::palette_edit::{PreviewImage, read_preview_image};
 use palettecore_widgets::{ImageGroup, ImageLayer, ImageView, PreviewFiles};
@@ -13,16 +14,11 @@ use crate::document::Loaded;
 
 /// Pixels of a capture that do not decode
 const UNDECODABLE_COLOR: Color32 = Color32::from_rgb(255, 0, 255);
-/// Capture colors are on a grid of this step in red and green
-const GRID_STEP: i32 = 17;
-/// How far a capture color may lie from the grid and still decode
-const TOLERANCE: i32 = 8;
 const INDEX_SUFFIX: &str = "_index";
 const LIGHT_SUFFIX: &str = "_light";
 
 /// A scene captured twice: once showing each pixel's palette index, once
-/// its colormap row, each encoded as red (value mod 16)·17 and green
-/// (value div 16)·17
+/// its colormap row, encoded as `pal_fade::capture` describes
 pub struct Capture {
     pub width: usize,
     pub height: usize,
@@ -37,18 +33,6 @@ pub struct Capture {
 pub enum CaptureFile {
     Pair(Capture),
     Light,
-}
-
-/// The value a capture color encodes, if it lies close enough to the grid
-fn decode([red, green, blue]: [u8; 3]) -> Option<usize> {
-    let snap = |value: u8| {
-        let step = (value as i32 + GRID_STEP / 2) / GRID_STEP;
-        ((value as i32 - step * GRID_STEP).abs() <= TOLERANCE).then_some(step as usize)
-    };
-    match blue as i32 <= TOLERANCE {
-        true => Some(snap(red)? + 16 * snap(green)?),
-        false => None,
-    }
 }
 
 fn read_rgb(path: &Path) -> Result<image::RgbImage, String> {
@@ -362,26 +346,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_colors_decode_with_some_distortion() {
-        assert_eq!(decode([0, 0, 0]), Some(0));
-        assert_eq!(decode([255, 255, 0]), Some(255));
-        assert_eq!(decode([5 * 17 + 1, 3 * 17 - 1, 1]), Some(5 + 16 * 3));
-        assert_eq!(decode([5 * 17 + 8, 0, 0]), Some(5));
-        assert_eq!(decode([5 * 17 + 9, 0, 0]), Some(6));
-        assert_eq!(decode([0, 0, 40]), None);
-        // Every value survives the distortion seen from dsda-doom
-        for value in 0..256usize {
-            let red = ((value % 16) * 17) as u8;
-            let green = ((value / 16) * 17) as u8;
-            assert_eq!(decode([red.saturating_add(1), green.saturating_add(1), 1]), Some(value));
-        }
-    }
-
-    #[test]
     fn captures_pair_their_index_and_light_images() {
         let directory = std::env::temp_dir().join(format!("pal-fade-gui-capture-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        let encode = |value: usize| image::Rgb([((value % 16) * 17) as u8, ((value / 16) * 17) as u8, 0]);
+        let encode = |value: usize| image::Rgb(pal_fade::capture::encode(value as u8));
         let indices = image::RgbImage::from_fn(3, 1, |x, _| match x {
             2 => image::Rgb([0, 0, 200]),
             _ => encode(40 + x as usize),
