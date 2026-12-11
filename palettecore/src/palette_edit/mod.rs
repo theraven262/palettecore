@@ -19,8 +19,8 @@ mod playback;
 mod preview;
 
 pub use effects::{
-    Effect, EffectCurve, EffectFields, EffectGroup, EffectSettings, Effects, End, HuePath, Interpolation, PlaypalLayout,
-    ResolvedEffect, Target, create_effect_palette, create_playpal,
+    Effect, EffectCurve, EffectGroup, EffectOperation, EffectSettings, Effects, End, HuePath, Interpolation,
+    OperationKind, PlaypalLayout, create_effect_palette, create_playpal,
 };
 pub use playback::{Animation, LEAD_TICS, TICS_PER_SECOND};
 pub use output::{PaletteFormat, save_colors, save_playpal};
@@ -482,16 +482,18 @@ mod tests {
         let mut effects = Effects::new(PlaypalLayout::Hexen);
         effects.output = Some("playpal.wad".to_string());
         let settings = effects.settings.entry(Effect::Poison).or_default();
-        settings.default.first = Some(End::Target { color: [1, 2, 3], amount: 0.25 });
-        settings.default.last = Some(End::Derived);
-        settings.ranges.insert(
-            "Green".to_string(),
-            EffectFields {
-                curve: Some(EffectCurve::Gamma { exponent: 2f32 }),
-                interpolation: Some(Interpolation::Oklch { hue: HuePath::Longer }),
-                ..Default::default()
-            },
-        );
+        settings.default = Some(vec![EffectOperation {
+            first: End::Mix { color: [1, 2, 3], amount: 0.25 },
+            last: End::Derived,
+            ..EffectOperation::new(OperationKind::Mix)
+        }]);
+        let hue = EffectOperation {
+            curve: EffectCurve::Gamma { exponent: 2f32 },
+            interpolation: Interpolation::Oklch { hue: HuePath::Longer },
+            ..EffectOperation::new(OperationKind::Hue)
+        };
+        settings.ranges.insert("Green".to_string(), vec![hue, EffectOperation::new(OperationKind::Chroma)]);
+        settings.ranges.insert("Lights".to_string(), vec![]);
         let edit = PaletteEdit {
             palette: "hexen.png".to_string(),
             ranges: Some("hexen.ranges".to_string()),

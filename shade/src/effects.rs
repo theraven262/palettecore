@@ -6,7 +6,7 @@ use std::path::Path;
 use eframe::egui;
 use indexmap::IndexMap;
 use palettecore::palette_edit::{
-    Effect, EffectCurve, EffectFields, Effects, End, HuePath, Interpolation, PlaypalLayout, ResolvedEffect, Target,
+    EffectCurve, EffectOperation, Effects, End, HuePath, Interpolation, OperationKind, PlaypalLayout,
 };
 use palettecore_widgets::edit_oklch_rgb8;
 
@@ -216,152 +216,224 @@ fn show_editor(ui: &mut egui::Ui, model: &mut Model) {
     }
     ui.separator();
     let scope = range.filter(|_| model.edit_range_effect);
-    // What applies where the entry sets nothing
+    // What applies where the entry has no stack of its own
     let (base, from) = match &scope {
-        Some(_) => (effects.resolve(effect, None), "from every color's settings"),
-        None => (effect.get_built_in(), "the game's"),
+        Some(_) => (effects.resolve(effect, None), "From every color's operations"),
+        None => (effect.get_built_in(), "The game's operations"),
     };
     // The palettes the gradient is spread over
     let count = effects.get_place(group, 0).1;
     let names: Vec<&str> = model.definitions.iter().map(|definition| definition.name.as_str()).collect();
     let settings = effects.settings.entry(effect).or_default();
-    let fields = match &scope {
-        Some(name) => {
-            if !settings.ranges.contains_key(name) {
-                settings.ranges.insert(name.clone(), EffectFields::default());
+    let mut own = match &scope {
+        Some(name) => settings.ranges.get(name).cloned(),
+        None => settings.default.clone(),
+    };
+    let (label, hint) = match &scope {
+        Some(name) => (
+            format!("Own operations for {name}"),
+            "a stack for this range's core colors, in place of the one for every color",
+        ),
+        None => (
+            "Change the game's operations".to_string(),
+            "a stack for every color, in place of the game's",
+        ),
+    };
+    let mut set = own.is_some();
+    if ui.checkbox(&mut set, label).on_hover_text(hint).changed() {
+        own = set.then(|| base.clone());
+    }
+    let id = egui::Id::unique(("effect stack", effect, &scope));
+    match &mut own {
+        Some(stack) => edit_stack(ui, stack, count, id),
+        None => {
+            ui.weak(format!("{from}:"));
+            for (position, operation) in base.iter().enumerate() {
+                ui.weak(describe_operation(position, operation, count));
+            }
+            if base.is_empty() {
+                ui.weak("none: the colors stay as they are");
+            }
+        }
+    }
+    match &scope {
+        Some(name) => match own {
+            Some(stack) if settings.ranges.contains_key(name) => settings.ranges[name] = stack,
+            Some(stack) => {
+                settings.ranges.insert(name.clone(), stack);
                 sort_ranges(&mut settings.ranges, &names);
             }
-            &mut settings.ranges[name]
-        }
-        None => &mut settings.default,
-    };
-    let id = (effect, scope.clone());
-    edit_fields(ui, fields, &base, from, count, id);
-    // Entries that set nothing leave the file
-    settings.ranges.retain(|_, fields| !fields.is_empty());
+            None => {
+                settings.ranges.shift_remove(name);
+            }
+        },
+        None => settings.default = own,
+    }
     effects.settings.retain(|_, settings| !settings.is_empty());
 }
 
 /// Ranges in the order of their definitions; unknown names after them
-fn sort_ranges(ranges: &mut IndexMap<String, EffectFields>, names: &[&str]) {
+fn sort_ranges(ranges: &mut IndexMap<String, Vec<EffectOperation>>, names: &[&str]) {
     let get_position = |name: &str| names.iter().position(|other| *other == name).unwrap_or(usize::MAX);
     ranges.sort_by(|a, _, b, _| get_position(a).cmp(&get_position(b)));
 }
 
-fn edit_fields(
-    ui: &mut egui::Ui,
-    fields: &mut EffectFields,
-    base: &ResolvedEffect,
-    from: &str,
-    count: usize,
-    id: (Effect, Option<String>),
-) {
-    // What the ends give with this entry's settings, derived ones included
-    let mut current = *base;
-    fields.apply_to(&mut current);
-    let first_target = current.get_target(0, count);
-    let last_target = current.get_target(count - 1, count);
-    if count == 1 {
-        show_field(
-            ui,
-            "Target",
-            "the color mixed towards, and how far",
-            &mut fields.first,
-            base.first,
-            from,
-            |end| describe_end(end, first_target),
-            |ui, end| edit_end(ui, end, None, first_target, egui::Id::unique(("effect first", &id))),
-        );
-    } else {
-        let derived_hint = "derived: on the gradient from the normal palette, before the first palette, through the other end";
-        let last_derived = current.last == End::Derived;
-        let first_derived = current.first == End::Derived;
-        show_field(
-            ui,
-            "First",
-            &format!("the first palette's target color and how far towards it; {derived_hint}"),
-            &mut fields.first,
-            base.first,
-            from,
-            |end| describe_end(end, first_target),
-            |ui, end| {
-                edit_end(ui, end, Some(!last_derived), first_target, egui::Id::unique(("effect first", &id)))
-            },
-        );
-        show_field(
-            ui,
-            "Last",
-            &format!("the last palette's target color and how far towards it; {derived_hint}"),
-            &mut fields.last,
-            base.last,
-            from,
-            |end| describe_end(end, last_target),
-            |ui, end| {
-                edit_end(ui, end, Some(!first_derived), last_target, egui::Id::unique(("effect last", &id)))
-            },
-        );
-        show_field(
-            ui,
-            "Curve",
-            "how the palettes are spread between the first and last, or from the normal palette when an end is derived",
-            &mut fields.curve,
-            base.curve,
-            from,
-            describe_curve,
-            edit_curve,
-        );
-    }
-    show_field(
-        ui,
-        "Interpolation",
-        "the path each color takes towards its target",
-        &mut fields.interpolation,
-        base.interpolation,
-        from,
-        describe_interpolation,
-        edit_interpolation,
-    );
+enum Move {
+    Up,
+    Down,
+    Remove,
 }
 
-/// A setting with a checkbox for whether this entry sets it: checked, it
-/// starts from what applied before and is edited; unchecked, what applies
-/// is described
-#[allow(clippy::too_many_arguments)]
-fn show_field<T: Copy>(
-    ui: &mut egui::Ui,
-    label: &str,
-    hint: &str,
-    own: &mut Option<T>,
-    base: T,
-    from: &str,
-    describe: impl Fn(&T) -> String,
-    edit: impl FnOnce(&mut egui::Ui, &mut T),
-) {
-    let mut set = own.is_some();
-    if ui.checkbox(&mut set, egui::RichText::new(label).strong()).on_hover_text(hint).changed() {
-        *own = set.then_some(base);
+/// The operations, applied in order, each with its settings
+fn edit_stack(ui: &mut egui::Ui, stack: &mut Vec<EffectOperation>, count: usize, id: egui::Id) {
+    let mut moved = None;
+    let len = stack.len();
+    for (position, operation) in stack.iter_mut().enumerate() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(format!("{}.", position + 1));
+                let kind = operation.get_kind();
+                egui::ComboBox::from_id_salt(id.with(("kind", position)))
+                    .selected_text(kind.map_or("—", OperationKind::get_name))
+                    .show_ui(ui, |ui| {
+                        for choice in OperationKind::ALL {
+                            if ui.selectable_label(kind == Some(choice), choice.get_name()).clicked() {
+                                match kind {
+                                    Some(_) => operation.set_kind(choice),
+                                    None => operation.last = End::create(choice),
+                                }
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(KIND_HINT);
+                if ui.add_enabled(position > 0, egui::Button::new("▲").small()).clicked() {
+                    moved = Some((position, Move::Up));
+                }
+                if ui.add_enabled(position + 1 < len, egui::Button::new("▼").small()).clicked() {
+                    moved = Some((position, Move::Down));
+                }
+                if ui.small_button("✕").on_hover_text("remove this operation").clicked() {
+                    moved = Some((position, Move::Remove));
+                }
+            });
+            edit_operation(ui, operation, count, id.with(position));
+        });
     }
-    ui.indent(label, |ui| match own {
-        Some(value) => edit(ui, value),
-        None => {
-            ui.weak(format!("{from}: {}", describe(&base)));
+    match moved {
+        Some((position, Move::Up)) => stack.swap(position, position - 1),
+        Some((position, Move::Down)) => stack.swap(position, position + 1),
+        Some((position, Move::Remove)) => {
+            stack.remove(position);
+        }
+        None => (),
+    }
+    if stack.is_empty() {
+        ui.weak("No operations: the colors stay as they are.");
+    }
+    ui.menu_button("Add operation", |ui| {
+        for kind in OperationKind::ALL {
+            if ui.button(kind.get_name()).on_hover_text(describe_kind_of(kind)).clicked() {
+                let mut operation = EffectOperation::new(kind);
+                // A single palette has only a target
+                if count == 1 {
+                    (operation.first, operation.last) = (operation.last, End::Derived);
+                }
+                stack.push(operation);
+                ui.close();
+            }
         }
     });
-    ui.add_space(4f32);
 }
 
-fn describe_target(target: &Target) -> String {
-    let [red, green, blue] = target.color;
-    format!("#{red:02x}{green:02x}{blue:02x} by {:.3}", target.amount)
-}
+const KIND_HINT: &str = "what the operation does; changing it keeps the amounts";
 
-/// An end, with what a derived one gives
-fn describe_end(end: &End, target: Option<Target>) -> String {
-    match (end, target) {
-        (End::Target { color, amount }, _) => describe_target(&Target { color: *color, amount: *amount }),
-        (End::Derived, Some(target)) => format!("derived, {}", describe_target(&target)),
-        (End::Derived, None) => "derived".to_string(),
+fn describe_kind_of(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::Mix => "towards a target color, along the interpolation",
+        OperationKind::Hue => "turns the Oklch hue",
+        OperationKind::Lightness => "adds to perceived lightness",
+        OperationKind::Chroma => "multiplies the Oklch chroma",
+        OperationKind::Multiply => "multiplies each channel by a filter color, as seen through tinted glass",
     }
+}
+
+fn edit_operation(ui: &mut egui::Ui, operation: &mut EffectOperation, count: usize, id: egui::Id) {
+    let kind = operation.get_kind();
+    let first_target = operation.get_target(0, count);
+    let last_target = operation.get_target(count - 1, count);
+    egui::Grid::new(id.with("fields")).num_columns(2).show(ui, |ui| {
+        if count == 1 {
+            ui.label("Target");
+            let end = match operation.first {
+                End::Derived => &mut operation.last,
+                _ => &mut operation.first,
+            };
+            ui.vertical(|ui| edit_end(ui, end, None, first_target, kind, id.with("first")));
+            ui.end_row();
+        } else {
+            let derived_hint = "derived: on the gradient from the normal palette, before the first palette, through the other end";
+            let (first_derived, last_derived) = (operation.first == End::Derived, operation.last == End::Derived);
+            ui.label("First").on_hover_text(derived_hint);
+            ui.vertical(|ui| edit_end(ui, &mut operation.first, Some(!last_derived), first_target, kind, id.with("first")));
+            ui.end_row();
+            ui.label("Last").on_hover_text(derived_hint);
+            ui.vertical(|ui| edit_end(ui, &mut operation.last, Some(!first_derived), last_target, kind, id.with("last")));
+            ui.end_row();
+            ui.label("Curve")
+                .on_hover_text("how the palettes are spread between the first and last, or from the normal palette when an end is derived");
+            edit_curve(ui, &mut operation.curve);
+            ui.end_row();
+        }
+        if kind.is_some_and(OperationKind::is_blended) {
+            ui.label("Interpolation").on_hover_text("the path each color takes towards its target");
+            ui.vertical(|ui| edit_interpolation(ui, &mut operation.interpolation));
+            ui.end_row();
+        }
+    });
+}
+
+fn get_hex(color: [u8; 3]) -> String {
+    let [red, green, blue] = color;
+    format!("#{red:02x}{green:02x}{blue:02x}")
+}
+
+/// A set end's setting and amount
+fn describe_end(end: &End) -> String {
+    let amount = end.get_amount().unwrap_or(0f32);
+    match end {
+        End::Derived => "derived".to_string(),
+        End::Mix { color, .. } => format!("{} by {amount:.3}", get_hex(*color)),
+        End::Hue { degrees, .. } => format!("{degrees:+.1}° by {amount:.3}"),
+        End::Lightness { add, .. } => format!("{add:+.1} by {amount:.3}"),
+        End::Chroma { scale, .. } => format!("×{scale:.2} by {amount:.3}"),
+        End::Multiply { color, .. } => format!("{} by {amount:.3}", get_hex(*color)),
+    }
+}
+
+/// An operation in one line, for stacks that are not edited
+fn describe_operation(position: usize, operation: &EffectOperation, count: usize) -> String {
+    let kind = operation.get_kind().map_or("—", OperationKind::get_name);
+    let describe = |end: &End, target: Option<End>| match (end, target) {
+        (End::Derived, Some(target)) => format!("derived ({})", describe_end(&target)),
+        _ => describe_end(end),
+    };
+    let mut text = match count {
+        1 => format!("{}. {kind}: {}", position + 1, describe(&operation.first, operation.get_target(0, 1))),
+        _ => format!(
+            "{}. {kind}: first {}, last {}",
+            position + 1,
+            describe(&operation.first, operation.get_target(0, count)),
+            describe(&operation.last, operation.get_target(count - 1, count)),
+        ),
+    };
+    if count > 1 && operation.curve != EffectCurve::Linear {
+        text += &format!(", {}", describe_curve(&operation.curve));
+    }
+    if operation.get_kind().is_some_and(OperationKind::is_blended) && operation.interpolation != Interpolation::Srgb {
+        text += &format!(", {}", describe_interpolation(&operation.interpolation));
+    }
+    text
 }
 
 fn describe_curve(curve: &EffectCurve) -> String {
@@ -391,7 +463,14 @@ fn describe_interpolation(interpolation: &Interpolation) -> String {
 /// An end as derived or set; `can_derive` is None where an end cannot be
 /// derived, and false while the other end is derived. Setting a derived
 /// end starts from what it gave.
-fn edit_end(ui: &mut egui::Ui, end: &mut End, can_derive: Option<bool>, target: Option<Target>, id: egui::Id) {
+fn edit_end(
+    ui: &mut egui::Ui,
+    end: &mut End,
+    can_derive: Option<bool>,
+    target: Option<End>,
+    kind: Option<OperationKind>,
+    id: egui::Id,
+) {
     if let Some(can_derive) = can_derive {
         ui.horizontal(|ui| {
             let derived = *end == End::Derived;
@@ -403,25 +482,52 @@ fn edit_end(ui: &mut egui::Ui, end: &mut End, can_derive: Option<bool>, target: 
                 *end = End::Derived;
             }
             if ui.selectable_label(!derived, "Set").clicked() && derived {
-                let target = target.unwrap_or(Target { color: [255, 255, 255], amount: 0f32 });
-                *end = End::Target { color: target.color, amount: target.amount };
+                *end = target.unwrap_or_else(|| End::create(kind.unwrap_or(OperationKind::Mix)));
             }
         });
     }
+    let amount_hint = "0 leaves each color as it is, 1 applies the operation in full";
     match end {
         End::Derived => {
             if let Some(target) = target {
-                ui.weak(describe_target(&target));
+                ui.weak(describe_end(&target));
             }
+            return;
         }
-        End::Target { color, amount } => {
+        End::Mix { color, .. } | End::Multiply { color, .. } => {
             edit_oklch_rgb8(ui, id, color);
+        }
+        End::Hue { degrees, .. } => {
             ui.horizontal(|ui| {
-                ui.label("Amount");
-                ui.add(egui::Slider::new(amount, 0f32..=1f32).fixed_decimals(3))
-                    .on_hover_text("0 keeps each color, 1 gives the target");
+                ui.label("Degrees");
+                ui.add(egui::DragValue::new(degrees).range(-360f32..=360f32).speed(0.5).fixed_decimals(1).suffix("°"));
             });
         }
+        End::Lightness { add, .. } => {
+            ui.horizontal(|ui| {
+                ui.label("Add");
+                ui.add(egui::DragValue::new(add).range(-100f32..=100f32).speed(0.2).fixed_decimals(1))
+                    .on_hover_text("to perceived lightness, on its scale of 0 to 100");
+            });
+        }
+        End::Chroma { scale, .. } => {
+            ui.horizontal(|ui| {
+                ui.label("Scale");
+                ui.add(egui::DragValue::new(scale).range(0f32..=4f32).speed(0.01).fixed_decimals(2))
+                    .on_hover_text("0 gives gray, 1 keeps the chroma, 2 doubles it");
+            });
+        }
+    }
+    if let End::Mix { amount, .. }
+    | End::Hue { amount, .. }
+    | End::Lightness { amount, .. }
+    | End::Chroma { amount, .. }
+    | End::Multiply { amount, .. } = end
+    {
+        ui.horizontal(|ui| {
+            ui.label("Amount");
+            ui.add(egui::Slider::new(amount, 0f32..=1f32).fixed_decimals(3)).on_hover_text(amount_hint);
+        });
     }
 }
 

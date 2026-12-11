@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
-use palette::{IntoColor, Oklcha, convert::FromColorUnclamped};
+use palette::{IntoColor, LinSrgb, Oklcha, Srgb, convert::FromColorUnclamped};
 use serde::{Deserialize, Serialize};
 
 use crate::color::ConvertibleColor;
@@ -134,40 +134,75 @@ impl Effect {
         }
     }
 
-    /// The settings that reproduce the game's own palettes
-    pub fn get_built_in(self) -> ResolvedEffect {
-        let target = |color: [u8; 3], amount: f32| End::Target { color, amount };
+    /// The operations that reproduce the game's own palettes: a single mix
+    pub fn get_built_in(self) -> Vec<EffectOperation> {
+        let mix = |color: [u8; 3], amount: f32| End::Mix { color, amount };
         let (first, last) = match self {
             // The game's palettes go evenly from the normal palette to the
             // last: 1/9 to 8/9 of red, 1/8 to 4/8 of gold, 1/10 to 8/10
-            Effect::Damage => (End::Derived, target([255, 0, 0], 8f32 / 9f32)),
-            Effect::Pickup => (End::Derived, target([215, 186, 69], 0.5)),
+            Effect::Damage => (End::Derived, mix([255, 0, 0], 8f32 / 9f32)),
+            Effect::Pickup => (End::Derived, mix([215, 186, 69], 0.5)),
             // The game's palette was made with a green of 256, one more than
             // a color can hold, so 40 of its values are one higher than these
-            Effect::Radiation => (target([0, 255, 0], 0.125), End::Derived),
-            Effect::Poison => (End::Derived, target([44, 92, 36], 0.8)),
-            Effect::Ice => (target([0, 0, 224], 0.5), End::Derived),
-            Effect::Wraithverge => (target([130, 130, 130], 0.5), target([70, 70, 70], 0.5)),
-            Effect::Bloodscourge => (target([150, 110, 0], 0.5), target([100, 73, 0], 0.5)),
+            Effect::Radiation => (mix([0, 255, 0], 0.125), End::Derived),
+            Effect::Poison => (End::Derived, mix([44, 92, 36], 0.8)),
+            Effect::Ice => (mix([0, 0, 224], 0.5), End::Derived),
+            Effect::Wraithverge => (mix([130, 130, 130], 0.5), mix([70, 70, 70], 0.5)),
+            Effect::Bloodscourge => (mix([150, 110, 0], 0.5), mix([100, 73, 0], 0.5)),
         };
-        ResolvedEffect {
+        vec![EffectOperation {
             first,
             last,
             curve: EffectCurve::Linear,
             interpolation: Interpolation::Srgb,
-        }
+        }]
     }
 }
 
-/// What a color is mixed towards, and how far: 0 keeps the color, 1 gives
-/// the target
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Target {
-    pub color: [u8; 3],
-    pub amount: f32,
+/// What an operation of an effect does to a color
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationKind {
+    /// Towards a target color, along the interpolation
+    Mix,
+    /// Turns the Oklch hue
+    Hue,
+    /// Adds to perceived lightness
+    Lightness,
+    /// Multiplies the Oklch chroma
+    Chroma,
+    /// Multiplies each channel by a filter color in linear light, as seen
+    /// through tinted glass
+    Multiply,
 }
 
-/// An effect's first or last palette
+impl OperationKind {
+    pub const ALL: [OperationKind; 5] = [
+        OperationKind::Mix,
+        OperationKind::Hue,
+        OperationKind::Lightness,
+        OperationKind::Chroma,
+        OperationKind::Multiply,
+    ];
+
+    pub fn get_name(self) -> &'static str {
+        match self {
+            OperationKind::Mix => "Mix",
+            OperationKind::Hue => "Hue",
+            OperationKind::Lightness => "Lightness",
+            OperationKind::Chroma => "Chroma",
+            OperationKind::Multiply => "Multiply",
+        }
+    }
+
+    /// Whether the operation blends towards a color, so that the
+    /// interpolation matters
+    pub fn is_blended(self) -> bool {
+        matches!(self, OperationKind::Mix | OperationKind::Multiply)
+    }
+}
+
+/// An operation's first or last palette: its setting and the amount of it,
+/// from 0 (the color unchanged) to 1 (the operation in full), or derived
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum End {
@@ -176,14 +211,148 @@ pub enum End {
     /// the way to the last, a derived last one continues the line from the
     /// normal palette through the first
     Derived,
-    /// Mixed towards `color` by `amount`
-    Target { color: [u8; 3], amount: f32 },
+    Mix { color: [u8; 3], amount: f32 },
+    /// Turns the hue by `degrees`
+    Hue { degrees: f32, amount: f32 },
+    /// Adds `add` to perceived lightness, on its scale of 0 to 100
+    Lightness { add: f32, amount: f32 },
+    /// Multiplies chroma by `scale`
+    Chroma { scale: f32, amount: f32 },
+    Multiply { color: [u8; 3], amount: f32 },
+}
+
+impl End {
+    /// A set end of the operation, at full amount and a setting that shows
+    pub fn create(kind: OperationKind) -> End {
+        match kind {
+            OperationKind::Mix => End::Mix { color: [255, 255, 255], amount: 0.5 },
+            OperationKind::Hue => End::Hue { degrees: 30f32, amount: 1f32 },
+            OperationKind::Lightness => End::Lightness { add: 10f32, amount: 1f32 },
+            OperationKind::Chroma => End::Chroma { scale: 0.5, amount: 1f32 },
+            OperationKind::Multiply => End::Multiply { color: [255, 160, 160], amount: 1f32 },
+        }
+    }
+
+    pub fn get_kind(self) -> Option<OperationKind> {
+        match self {
+            End::Derived => None,
+            End::Mix { .. } => Some(OperationKind::Mix),
+            End::Hue { .. } => Some(OperationKind::Hue),
+            End::Lightness { .. } => Some(OperationKind::Lightness),
+            End::Chroma { .. } => Some(OperationKind::Chroma),
+            End::Multiply { .. } => Some(OperationKind::Multiply),
+        }
+    }
+
+    pub fn get_amount(self) -> Option<f32> {
+        match self {
+            End::Derived => None,
+            End::Mix { amount, .. }
+            | End::Hue { amount, .. }
+            | End::Lightness { amount, .. }
+            | End::Chroma { amount, .. }
+            | End::Multiply { amount, .. } => Some(amount),
+        }
+    }
+
+    /// The end with another amount; a derived end stays derived
+    pub fn set_amount(mut self, value: f32) -> End {
+        match &mut self {
+            End::Derived => (),
+            End::Mix { amount, .. }
+            | End::Hue { amount, .. }
+            | End::Lightness { amount, .. }
+            | End::Chroma { amount, .. }
+            | End::Multiply { amount, .. } => *amount = value,
+        }
+        self
+    }
+
+    /// The end as another operation, keeping its amount and, between the
+    /// two operations with a color, its color
+    pub fn convert(self, kind: OperationKind) -> End {
+        if self == End::Derived || self.get_kind() == Some(kind) {
+            return self;
+        }
+        let converted = match (self, End::create(kind)) {
+            (End::Mix { color, .. } | End::Multiply { color, .. }, End::Mix { amount, .. }) => End::Mix { color, amount },
+            (End::Mix { color, .. } | End::Multiply { color, .. }, End::Multiply { amount, .. }) => {
+                End::Multiply { color, amount }
+            }
+            (_, created) => created,
+        };
+        converted.set_amount(self.get_amount().unwrap_or(1f32))
+    }
+
+    /// The end `along` of the way from `self` to `other`, both set and of
+    /// the same operation; None otherwise
+    fn interpolate(self, other: End, along: f32, interpolation: Interpolation) -> Option<End> {
+        let between = |from: f32, to: f32| from + (to - from) * along;
+        let color = |from: [u8; 3], to: [u8; 3]| mix(from, to, along, interpolation, Rounding::Nearest);
+        let amount = between(self.get_amount()?, other.get_amount()?);
+        let interpolated = match (self, other) {
+            (End::Mix { color: from, .. }, End::Mix { color: to, .. }) => End::Mix { color: color(from, to), amount },
+            (End::Hue { degrees: from, .. }, End::Hue { degrees: to, .. }) => End::Hue {
+                degrees: between(from, to),
+                amount,
+            },
+            (End::Lightness { add: from, .. }, End::Lightness { add: to, .. }) => End::Lightness {
+                add: between(from, to),
+                amount,
+            },
+            (End::Chroma { scale: from, .. }, End::Chroma { scale: to, .. }) => End::Chroma {
+                scale: between(from, to),
+                amount,
+            },
+            (End::Multiply { color: from, .. }, End::Multiply { color: to, .. }) => End::Multiply {
+                color: color(from, to),
+                amount,
+            },
+            _ => return None,
+        };
+        Some(interpolated)
+    }
+
+    /// The color after this end's operation, which must be set
+    fn apply(self, color: [u8; 3], interpolation: Interpolation) -> [u8; 3] {
+        let amount = self.get_amount().unwrap_or(0f32).clamp(0f32, 1f32);
+        if amount == 0f32 {
+            return color;
+        }
+        let change_lch = |change: &dyn Fn(&mut Oklcha)| {
+            let mut lch: Oklcha = get_color(color).inner.into_color();
+            change(&mut lch);
+            get_rgb8(get_fitted(&get_color(color), lch, false))
+        };
+        match self {
+            End::Derived => color,
+            End::Mix { color: target, .. } => mix(color, target, amount, interpolation, Rounding::TowardsZero),
+            End::Multiply { color: filter, .. } => {
+                let linear = |rgb: [u8; 3]| Srgb::new(rgb[0], rgb[1], rgb[2]).into_format::<f32>().into_linear();
+                let (own, filter) = (linear(color), linear(filter));
+                let filtered: Srgb<u8> =
+                    Srgb::from_linear(LinSrgb::new(own.red * filter.red, own.green * filter.green, own.blue * filter.blue));
+                let target = [filtered.red, filtered.green, filtered.blue];
+                mix(color, target, amount, interpolation, Rounding::TowardsZero)
+            }
+            End::Hue { degrees, .. } => change_lch(&|lch: &mut Oklcha| lch.hue += degrees * amount),
+            End::Chroma { scale, .. } => {
+                change_lch(&|lch: &mut Oklcha| lch.chroma *= (1f32 + (scale - 1f32) * amount).max(0f32))
+            }
+            End::Lightness { add, .. } => {
+                let mut changed = get_color(color);
+                changed.set_perceived_lightness(changed.get_perceived_lightness() + add * amount);
+                get_rgb8(changed)
+            }
+        }
+    }
 }
 
 /// How the palettes between an effect's first and last are spread
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum EffectCurve {
     /// Evenly
+    #[default]
     Linear,
     /// The position from first to last raised to `exponent`: below 1 the
     /// effect builds up quickly at first, above 1 slowly
@@ -215,10 +384,11 @@ pub enum HuePath {
 }
 
 /// The path a color takes towards its target
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum Interpolation {
     /// A straight mix of the 8-bit values, as the games' palettes were
     /// made: the change is truncated towards zero
+    #[default]
     Srgb,
     /// A straight line in Oklab; colors of opposite hues pass through gray
     Oklab,
@@ -227,52 +397,80 @@ pub enum Interpolation {
     Oklch { hue: HuePath },
 }
 
-/// The settings an effect gives a color, all of them known
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ResolvedEffect {
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// One operation of an effect's stack: its first and last palettes, the
+/// curve between them and, for operations towards a color, the path
+/// colors take
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectOperation {
+    /// Effects with one palette use only this, unless it is derived
     pub first: End,
     pub last: End,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub curve: EffectCurve,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub interpolation: Interpolation,
 }
 
-impl ResolvedEffect {
-    /// The target of the palette `position` among the effect's `count`;
-    /// None when both ends are derived, which leaves colors unchanged
-    pub fn get_target(&self, position: usize, count: usize) -> Option<Target> {
+impl EffectOperation {
+    /// A new operation: its last palette set, the others derived
+    pub fn new(kind: OperationKind) -> Self {
+        EffectOperation {
+            first: End::Derived,
+            last: End::create(kind),
+            curve: EffectCurve::Linear,
+            interpolation: Interpolation::Srgb,
+        }
+    }
+
+    /// The operation of its set ends; None when both are derived
+    pub fn get_kind(&self) -> Option<OperationKind> {
+        self.first.get_kind().or(self.last.get_kind())
+    }
+
+    /// Changes both ends to another operation
+    pub fn set_kind(&mut self, kind: OperationKind) {
+        self.first = self.first.convert(kind);
+        self.last = self.last.convert(kind);
+    }
+
+    /// The set end of the palette `position` among the effect's `count`;
+    /// None when both ends are derived or of different operations, which
+    /// leaves colors unchanged
+    pub fn get_target(&self, position: usize, count: usize) -> Option<End> {
         let count = count.max(1);
         // The distance from the normal palette, at 0, to the last, at 1
         let get_from_normal =
             |position: usize| self.curve.get_amount((position + 1) as f32 / count as f32).clamp(0f32, 1f32);
         match (self.first, self.last) {
-            (End::Target { color, amount }, _) if count == 1 => Some(Target { color, amount }),
-            (End::Derived, End::Target { color, amount }) => Some(Target {
-                color,
-                amount: amount * get_from_normal(position),
-            }),
-            (End::Target { color, amount }, End::Derived) => {
-                let first = get_from_normal(0);
-                let scale = match first > 0f32 {
-                    true => get_from_normal(position) / first,
+            (End::Derived, End::Derived) => None,
+            (first, _) if count == 1 && first != End::Derived => Some(first),
+            (End::Derived, last) => Some(last.set_amount(last.get_amount()? * get_from_normal(position))),
+            (first, End::Derived) => {
+                let start = get_from_normal(0);
+                let scale = match start > 0f32 {
+                    true => get_from_normal(position) / start,
                     false => 1f32,
                 };
-                Some(Target {
-                    color,
-                    amount: (amount * scale).min(1f32),
-                })
+                Some(first.set_amount((first.get_amount()? * scale).min(1f32)))
             }
-            (End::Target { color: first_color, amount: first }, End::Target { color: last_color, amount: last }) => {
+            (first, last) => {
                 let along = self
                     .curve
                     .get_amount(position as f32 / (count - 1) as f32)
                     .clamp(0f32, 1f32);
-                Some(Target {
-                    color: mix(first_color, last_color, along, self.interpolation, Rounding::Nearest),
-                    amount: first + (last - first) * along,
-                })
+                first.interpolate(last, along, self.interpolation)
             }
-            (End::Derived, End::Derived) => None,
         }
+    }
+
+    /// The color after the operation's `target`, from `get_target`
+    pub fn apply(&self, color: [u8; 3], target: End) -> [u8; 3] {
+        target.apply(color, self.interpolation)
     }
 }
 
@@ -283,52 +481,25 @@ fn write_inner<T: Serialize, S: serde::Serializer>(value: &Option<T>, serializer
     }
 }
 
-/// Settings of an effect that override those applying otherwise; unset
-/// ones are left as they were
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EffectFields {
-    /// The first palette's target. Effects with one palette use only this
-    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
-    pub first: Option<End>,
-    /// The last palette's target
-    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
-    pub last: Option<End>,
-    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
-    pub curve: Option<EffectCurve>,
-    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
-    pub interpolation: Option<Interpolation>,
-}
-
-impl EffectFields {
-    pub fn is_empty(&self) -> bool {
-        *self == EffectFields::default()
-    }
-
-    /// Sets what these fields set
-    pub fn apply_to(&self, resolved: &mut ResolvedEffect) {
-        resolved.first = self.first.unwrap_or(resolved.first);
-        resolved.last = self.last.unwrap_or(resolved.last);
-        resolved.curve = self.curve.unwrap_or(resolved.curve);
-        resolved.interpolation = self.interpolation.unwrap_or(resolved.interpolation);
-    }
-}
-
-/// An effect's settings for the whole palette and for single ranges
+/// An effect's stacks of operations, applied in order, where they differ
+/// from the game's: for every color and for single ranges. A range's stack
+/// replaces the one for every color as a whole; an empty stack leaves the
+/// colors unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EffectSettings {
-    /// Overrides the built-in settings for every color
-    #[serde(default, skip_serializing_if = "EffectFields::is_empty")]
-    pub default: EffectFields,
-    /// Overrides the defaults for the core colors of a range, by its name
+    /// Replaces the game's operations for every color
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
+    pub default: Option<Vec<EffectOperation>>,
+    /// Replaces the stack for every color for the core colors of a range,
+    /// by its name
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub ranges: IndexMap<String, EffectFields>,
+    pub ranges: IndexMap<String, Vec<EffectOperation>>,
 }
 
 impl EffectSettings {
     pub fn is_empty(&self) -> bool {
-        self.default.is_empty() && self.ranges.is_empty()
+        self.default.is_none() && self.ranges.is_empty()
     }
 }
 
@@ -346,14 +517,10 @@ pub struct Effects {
     /// Spread each effect over the palettes the games show, leaving out
     /// those they never pick, which repeat the first shown one. Off, the
     /// built-in settings give the games' own palettes.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub skip_unused: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<Effect, EffectSettings>,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl Effects {
@@ -375,22 +542,21 @@ impl Effects {
         }
     }
 
-    /// The settings of `effect` for colors of the range named `range`
-    /// (None: colors in no range, and the defaults)
-    pub fn resolve(&self, effect: Effect, range: Option<&str>) -> ResolvedEffect {
-        let mut resolved = effect.get_built_in();
-        if let Some(settings) = self.settings.get(&effect) {
-            settings.default.apply_to(&mut resolved);
-            if let Some(fields) = range.and_then(|range| settings.ranges.get(range)) {
-                fields.apply_to(&mut resolved);
-            }
+    /// The operations of `effect` for colors of the range named `range`
+    /// (None: colors in no range, and the stack for every color)
+    pub fn resolve(&self, effect: Effect, range: Option<&str>) -> Vec<EffectOperation> {
+        let settings = self.settings.get(&effect);
+        if let Some(stack) = range.and_then(|range| settings?.ranges.get(range)) {
+            return stack.clone();
         }
-        resolved
+        settings
+            .and_then(|settings| settings.default.clone())
+            .unwrap_or_else(|| effect.get_built_in())
     }
 
     /// Problems with the settings of the layout's effects: ranges that do
-    /// not exist, amounts outside 0 to 1, exponents not above 0, both ends
-    /// derived
+    /// not exist, amounts outside 0 to 1, exponents not above 0, scales
+    /// below 0, both ends derived or of different operations
     pub fn check(&self, definitions: &[RangeDefinition]) -> Vec<String> {
         let mut problems = vec![];
         for group in self.layout.get_groups() {
@@ -398,33 +564,45 @@ impl Effects {
                 continue;
             };
             let name = group.effect.get_name();
-            let check_fields = |problems: &mut Vec<String>, place: &str, fields: &EffectFields| {
-                for (end, target) in [("first", &fields.first), ("last", &fields.last)] {
-                    if let Some(End::Target { amount, .. }) = target
-                        && !(0f32..=1f32).contains(amount)
+            let check_stack = |problems: &mut Vec<String>, place: &str, stack: &[EffectOperation]| {
+                for (position, operation) in stack.iter().enumerate() {
+                    let place = format!("{name}{place}, operation {}", position + 1);
+                    for (end, value) in [("first", operation.first), ("last", operation.last)] {
+                        if let Some(amount) = value.get_amount()
+                            && !(0f32..=1f32).contains(&amount)
+                        {
+                            problems.push(format!("{place}: {end} amount {amount} is outside 0 to 1"));
+                        }
+                        if let End::Chroma { scale, .. } = value
+                            && scale < 0f32
+                        {
+                            problems.push(format!("{place}: {end} chroma scale {scale} is below 0"));
+                        }
+                    }
+                    if let EffectCurve::Gamma { exponent } = operation.curve
+                        && exponent <= 0f32
                     {
-                        problems.push(format!("{name}{place}: {end} amount {amount} is outside 0 to 1"));
+                        problems.push(format!("{place}: the curve's exponent must be above 0"));
+                    }
+                    match (operation.first.get_kind(), operation.last.get_kind()) {
+                        (None, None) => {
+                            problems.push(format!("{place}: the first and last palettes cannot both be derived"))
+                        }
+                        (Some(first), Some(last)) if first != last => {
+                            problems.push(format!("{place}: the first and last palettes are different operations"))
+                        }
+                        _ => (),
                     }
                 }
-                if let Some(EffectCurve::Gamma { exponent }) = fields.curve
-                    && exponent <= 0f32
-                {
-                    problems.push(format!("{name}{place}: the curve's exponent must be above 0"));
-                }
             };
-            let check_ends = |problems: &mut Vec<String>, place: &str, range: Option<&str>| {
-                if self.resolve(group.effect, range).get_target(0, group.count).is_none() {
-                    problems.push(format!("{name}{place}: the first and last palettes cannot both be derived"));
-                }
-            };
-            check_fields(&mut problems, "", &settings.default);
-            check_ends(&mut problems, "", None);
-            for (range, fields) in &settings.ranges {
+            if let Some(stack) = &settings.default {
+                check_stack(&mut problems, "", stack);
+            }
+            for (range, stack) in &settings.ranges {
                 if !definitions.iter().any(|definition| definition.name == *range) {
                     problems.push(format!("{name}: no range named \"{range}\""));
                 }
-                check_fields(&mut problems, &format!(" in {range}"), fields);
-                check_ends(&mut problems, &format!(" in {range}"), Some(range));
+                check_stack(&mut problems, &format!(" in {range}"), stack);
             }
         }
         problems
@@ -433,7 +611,7 @@ impl Effects {
 
 /// The colors of one of an effect's palettes, `position` among its
 /// `count`, from the normal palette's 8-bit colors. Each color takes the
-/// settings of the range whose core holds it.
+/// operations of the range whose core holds it, in order.
 pub fn create_effect_palette(
     colors: &[[u8; 3]],
     definitions: &[RangeDefinition],
@@ -441,15 +619,20 @@ pub fn create_effect_palette(
     group: EffectGroup,
     position: usize,
 ) -> Vec<[u8; 3]> {
-    let resolved: Vec<ResolvedEffect> = (0..definitions.len())
-        .map(|range| effects.resolve(group.effect, Some(&definitions[range].name)))
-        .collect();
-    let default = effects.resolve(group.effect, None);
     let (position, count) = effects.get_place(group, position);
-    let targets: Vec<Option<Target>> = resolved
+    // Each range's operations with their targets, and last those for
+    // colors in no range
+    let stacks: Vec<Vec<(EffectOperation, Option<End>)>> = definitions
         .iter()
-        .chain([&default])
-        .map(|effect| effect.get_target(position, count))
+        .map(|definition| Some(definition.name.as_str()))
+        .chain([None])
+        .map(|range| {
+            effects
+                .resolve(group.effect, range)
+                .into_iter()
+                .map(|operation| (operation, operation.get_target(position, count)))
+                .collect()
+        })
         .collect();
     colors
         .iter()
@@ -458,18 +641,11 @@ pub fn create_effect_palette(
             let range = definitions
                 .iter()
                 .position(|definition| definition.core.contains(&index))
-                .unwrap_or(resolved.len());
-            let effect = resolved.get(range).unwrap_or(&default);
-            match targets[range] {
-                Some(target) => mix(
-                    *color,
-                    target.color,
-                    target.amount.clamp(0f32, 1f32),
-                    effect.interpolation,
-                    Rounding::TowardsZero,
-                ),
-                None => *color,
-            }
+                .unwrap_or(definitions.len());
+            stacks[range].iter().fold(*color, |color, (operation, target)| match target {
+                Some(target) => operation.apply(color, *target),
+                None => color,
+            })
         })
         .collect()
 }
@@ -619,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn ranges_override_the_defaults() {
+    fn ranges_replace_the_stack() {
         let definitions = vec![RangeDefinition {
             name: "Lights".to_string(),
             core: vec![1],
@@ -627,14 +803,13 @@ mod tests {
         }];
         let mut effects = Effects::new(PlaypalLayout::Doom);
         let settings = effects.settings.entry(Effect::Damage).or_default();
-        settings.default.first = Some(End::Target { color: [0, 0, 0], amount: 1f32 });
-        settings.ranges.insert(
-            "Lights".to_string(),
-            EffectFields {
-                first: Some(End::Target { color: [0, 0, 255], amount: 0f32 }),
-                ..Default::default()
-            },
-        );
+        let black = EffectOperation {
+            first: End::Mix { color: [0, 0, 0], amount: 1f32 },
+            ..EffectOperation::new(OperationKind::Mix)
+        };
+        settings.default = Some(vec![black]);
+        // The lights are left as they are
+        settings.ranges.insert("Lights".to_string(), vec![]);
         let colors = [[200, 200, 200], [100, 100, 100]];
         let damage = PlaypalLayout::Doom.get_group(Effect::Damage).unwrap();
         let first = create_effect_palette(&colors, &definitions, &effects, damage, 0);
@@ -645,28 +820,93 @@ mod tests {
 
     #[test]
     fn derived_ends_lie_on_the_gradient_from_the_normal_palette() {
-        let effect = |first: End, last: End, curve: EffectCurve| ResolvedEffect {
+        let operation = |first: End, last: End, curve: EffectCurve| EffectOperation {
             first,
             last,
             curve,
             interpolation: Interpolation::Srgb,
         };
-        let red = End::Target { color: [255, 0, 0], amount: 0.1 };
-        let amounts = |effect: ResolvedEffect| -> Vec<f32> {
-            (0..4).map(|position| effect.get_target(position, 4).unwrap().amount).collect()
+        let red = End::Mix { color: [255, 0, 0], amount: 0.1 };
+        let amounts = |operation: EffectOperation| -> Vec<f32> {
+            (0..4)
+                .map(|position| operation.get_target(position, 4).unwrap().get_amount().unwrap())
+                .collect()
         };
-        let continued = amounts(effect(red, End::Derived, EffectCurve::Linear));
+        let continued = amounts(operation(red, End::Derived, EffectCurve::Linear));
         assert!(continued.iter().zip([0.1, 0.2, 0.3, 0.4]).all(|(a, b)| (a - b).abs() < 1e-6), "{continued:?}");
-        let reached = amounts(effect(End::Derived, End::Target { color: [255, 0, 0], amount: 0.8 }, EffectCurve::Gamma { exponent: 2f32 }));
+        let last = End::Mix { color: [255, 0, 0], amount: 0.8 };
+        let reached = amounts(operation(End::Derived, last, EffectCurve::Gamma { exponent: 2f32 }));
         let expected = [1f32, 4f32, 9f32, 16f32].map(|square| 0.8 * square / 16f32);
         assert!(reached.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{reached:?}");
         // Continuing past full strength stops there
-        let strong = amounts(effect(End::Target { color: [0; 3], amount: 0.4 }, End::Derived, EffectCurve::Linear));
+        let strong = amounts(operation(End::Mix { color: [0; 3], amount: 0.4 }, End::Derived, EffectCurve::Linear));
         assert_eq!(strong[3], 1f32);
-        assert_eq!(effect(End::Derived, End::Derived, EffectCurve::Linear).get_target(0, 4), None);
+        assert_eq!(operation(End::Derived, End::Derived, EffectCurve::Linear).get_target(0, 4), None);
         let mut effects = Effects::new(PlaypalLayout::Doom);
-        effects.settings.entry(Effect::Damage).or_default().default.last = Some(End::Derived);
-        assert_eq!(effects.check(&[]), ["Damage: the first and last palettes cannot both be derived"]);
+        let both_derived = operation(End::Derived, End::Derived, EffectCurve::Linear);
+        let mixed_kinds = operation(red, End::create(OperationKind::Hue), EffectCurve::Linear);
+        effects.settings.entry(Effect::Damage).or_default().default = Some(vec![both_derived, mixed_kinds]);
+        assert_eq!(
+            effects.check(&[]),
+            [
+                "Damage, operation 1: the first and last palettes cannot both be derived",
+                "Damage, operation 2: the first and last palettes are different operations",
+            ]
+        );
+    }
+
+    #[test]
+    fn operations_change_what_they_say() {
+        let operation = |last: End| EffectOperation {
+            first: End::Derived,
+            last,
+            curve: EffectCurve::Linear,
+            interpolation: Interpolation::Srgb,
+        };
+        let apply = |operation: EffectOperation, color: [u8; 3]| operation.apply(color, operation.get_target(1, 2).unwrap());
+        let lch = |rgb: [u8; 3]| Oklcha::from_color_unclamped(get_color(rgb).inner);
+        let orange = [200, 120, 40];
+        // Full amount at the last of two palettes
+        let turned = apply(operation(End::Hue { degrees: 60f32, amount: 1f32 }), orange);
+        let turn = lch(turned).hue.into_positive_degrees() - lch(orange).hue.into_positive_degrees();
+        assert!((turn - 60f32).abs() < 2f32, "{turn}");
+        let gray = apply(operation(End::Chroma { scale: 0f32, amount: 1f32 }), orange);
+        assert!(lch(gray).chroma < 0.01, "{gray:?}");
+        let lighter = apply(operation(End::Lightness { add: 10f32, amount: 1f32 }), orange);
+        let raised = get_color(lighter).get_perceived_lightness() - get_color(orange).get_perceived_lightness();
+        assert!((raised - 10f32).abs() < 1f32, "{raised}");
+        // A red filter keeps red and removes green and blue
+        let filtered = apply(operation(End::Multiply { color: [255, 0, 0], amount: 1f32 }), orange);
+        assert_eq!(filtered, [200, 0, 0]);
+        // Half the amount at the first of two palettes, derived
+        let half = operation(End::Hue { degrees: 60f32, amount: 1f32 }).get_target(0, 2).unwrap();
+        assert_eq!(half, End::Hue { degrees: 60f32, amount: 0.5 });
+    }
+
+    #[test]
+    fn stacks_apply_in_order() {
+        let mut effects = Effects::new(PlaypalLayout::Doom);
+        let to_white = EffectOperation {
+            first: End::Mix { color: [255, 255, 255], amount: 1f32 },
+            last: End::Derived,
+            ..EffectOperation::new(OperationKind::Mix)
+        };
+        let filter = EffectOperation {
+            first: End::Multiply { color: [255, 0, 0], amount: 1f32 },
+            last: End::Derived,
+            ..EffectOperation::new(OperationKind::Multiply)
+        };
+        effects.settings.entry(Effect::Radiation).or_default().default = Some(vec![to_white, filter]);
+        let radiation = PlaypalLayout::Doom.get_group(Effect::Radiation).unwrap();
+        assert_eq!(create_effect_palette(&[[0, 90, 0]], &[], &effects, radiation, 0), [[255, 0, 0]]);
+    }
+
+    #[test]
+    fn converting_keeps_the_amount_and_color() {
+        let mix = End::Mix { color: [1, 2, 3], amount: 0.25 };
+        assert_eq!(mix.convert(OperationKind::Multiply), End::Multiply { color: [1, 2, 3], amount: 0.25 });
+        assert_eq!(mix.convert(OperationKind::Hue).get_amount(), Some(0.25));
+        assert_eq!(End::Derived.convert(OperationKind::Hue), End::Derived);
     }
 
     #[test]
