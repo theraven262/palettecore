@@ -1,0 +1,122 @@
+//! The palette as a grid of 16 columns, marking the selected range and
+//! indices with problems
+
+use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+
+use palettecore_widgets::show_palette_grid;
+
+use crate::app::ERROR_COLOR;
+use crate::model::{Interaction, Mode, Model, Pick, Role, Tool};
+
+pub fn show_grid(ui: &mut egui::Ui, model: &Model) -> Interaction {
+    let len = model.swatches.len();
+    let grid = show_palette_grid(ui, &model.swatches, model.get_numbers(), Sense::click_and_drag(), 48f32);
+    let (cell, response) = (grid.cell, &grid.response);
+    let painter = ui.painter_at(grid.rect);
+    let get_cell = |index: usize| grid.get_cell(index);
+    let selection = ui.visuals().selection.stroke.color;
+
+    for index in 0..len {
+        let cell_rect = get_cell(index);
+        // The selected step's weight, as a bar along the bottom
+        if let Some(weight) = model.get_shown_weight(index).filter(|weight| *weight > 0f32) {
+            let height = (cell * 0.14).max(3f32);
+            let bar = Rect::from_min_size(
+                Pos2::new(cell_rect.left(), cell_rect.bottom() - height),
+                Vec2::new(cell_rect.width() * weight, height),
+            );
+            painter.rect_filled(bar.expand(1f32), 0f32, egui::Color32::BLACK);
+            painter.rect_filled(bar, 0f32, egui::Color32::WHITE);
+        }
+        // In no range's core colors, or in several
+        if model.owners[index].len() != 1 && !model.definitions.is_empty() {
+            let corners = cell_rect.shrink(cell * 0.2);
+            let stroke = Stroke::new(2f32, ERROR_COLOR);
+            painter.line_segment([corners.left_top(), corners.right_bottom()], stroke);
+            painter.line_segment([corners.right_top(), corners.left_bottom()], stroke);
+        }
+    }
+    // The selected range: its core outlined, its extensions underlined
+    if let Some(range) = model.selected {
+        for index in 0..len {
+            let cell_rect = get_cell(index);
+            match model.get_role(range, index) {
+                Some(Role::Core) => {
+                    painter.rect_stroke(cell_rect.shrink(1f32), 0f32, Stroke::new(2f32, selection), StrokeKind::Inside);
+                }
+                Some(Role::Darker | Role::Lighter) => {
+                    let bottom = cell_rect.bottom() - 3f32;
+                    painter.line_segment(
+                        [Pos2::new(cell_rect.left() + 3f32, bottom), Pos2::new(cell_rect.right() - 3f32, bottom)],
+                        Stroke::new(3f32, selection),
+                    );
+                }
+                None => (),
+            }
+        }
+    }
+
+    if let Some(index) = model.picked_index.filter(|_| model.mode == Mode::Colors) {
+        let cell_rect = get_cell(index);
+        painter.rect_stroke(cell_rect, 0f32, Stroke::new(3f32, egui::Color32::BLACK), StrokeKind::Inside);
+        painter.rect_stroke(cell_rect.shrink(1f32), 0f32, Stroke::new(1.5, egui::Color32::WHITE), StrokeKind::Inside);
+    }
+
+    let mut interaction = Interaction::default();
+    let get_index = |position: Pos2| grid.get_index(position);
+    let hovered = response.hover_pos().and_then(get_index);
+    if let Some(index) = hovered {
+        painter.rect_stroke(get_cell(index), 0f32, Stroke::new(1f32, egui::Color32::WHITE), StrokeKind::Inside);
+        interaction.hovered = Some(index);
+    }
+    match model.tool {
+        Tool::Select => {
+            if let Some(index) = hovered
+                && response.clicked()
+            {
+                interaction.clicked = Some(index);
+            }
+            if let Some(index) = hovered
+                && response.clicked()
+                && let Some(range) = model.owners[index].first()
+            {
+                interaction.picked = Some(match ui.input(|input| input.modifiers.command) {
+                    true => Pick::Compare(*range),
+                    false => Pick::Select(*range),
+                });
+            }
+        }
+        _ => paint(ui, response, get_index, cell, &mut interaction),
+    }
+    interaction
+}
+
+/// Indices under the pointer while a button is held, including those it
+/// passed over since the last frame
+fn paint(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    get_index: impl Fn(Pos2) -> Option<usize>,
+    cell: f32,
+    interaction: &mut Interaction,
+) {
+    let last_id = response.id.with("last pointer");
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let (Some(pointer), true) = (pointer, response.is_pointer_button_down_on()) else {
+        ui.data_mut(|data| data.remove::<Pos2>(last_id));
+        return;
+    };
+    let last = ui.data(|data| data.get_temp::<Pos2>(last_id)).unwrap_or(pointer);
+    ui.data_mut(|data| data.insert_temp(last_id, pointer));
+    let samples = ((pointer - last).length() / (cell * 0.25)).ceil().max(1f32) as usize;
+    for sample in 0..=samples {
+        let position = last.lerp(pointer, sample as f32 / samples as f32);
+        if let Some(index) = get_index(position)
+            && !interaction.painted.contains(&index)
+        {
+            interaction.painted.push(index);
+        }
+    }
+    interaction.stroke = true;
+    interaction.erase = ui.input(|input| input.pointer.secondary_down());
+}

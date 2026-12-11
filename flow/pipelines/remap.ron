@@ -1,0 +1,17 @@
+// The original range swap: swaps ranges of each image in a directory.
+//
+//   pal-flow run pipelines/remap.ron --set palette=doom.png --batch input=textures/ --set out=recolored/
+Pipeline(
+    palette: (
+        image: "{palette}",
+        ranges: "../../palettecore/definitions/doom.ranges",
+    ),
+    params: ["palette", "input", "out"],
+    nodes: {
+        "source": Load(path: "{input}"),
+        "swapped": Remap(input: "source", map: "maps/doom_swap.map"),
+    },
+    outputs: {
+        "swapped": "{out}/{input_stem}.png",
+    },
+)

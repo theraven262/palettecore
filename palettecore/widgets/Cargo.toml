@@ -1,0 +1,10 @@
+[package]
+name = "palettecore-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+palettecore = { version = "0.1.0", path = ".." }
+egui = "=0.37.0"
+rfd = "=0.17.2"

@@ -1,0 +1,42 @@
+// Recolours a base texture, blends in a recoloured overlay where the overlay
+// is dark, multiplies by a grime texture, adds a lighter border strip pasted
+// at the top without wrapping, and doubles the size.
+//
+//   pal-flow run pipelines/blend.ron --set palette=doom.png --set input=a.png --set overlay=b.png \
+//       --set grime=c.png --set out=result.png
+Pipeline(
+    palette: (
+        image: "{palette}",
+        ranges: "../../palettecore/definitions/doom.ranges",
+    ),
+    params: ["palette", "input", "overlay", "grime", "out"],
+    nodes: {
+        "base": Load(path: "{input}"),
+        "overlay": Load(path: "{overlay}"),
+        "grime": Load(path: "{grime}"),
+
+        "base_swapped": Remap(input: "base", map: "maps/doom_swap.map"),
+        "overlay_swapped": Remap(input: "overlay", map: "maps/doom_swap.map"),
+
+        // Overlay smaller than the base wraps (tiles) by default
+        "overlay_dark": StepMask(input: "overlay", lightness: 0.22),
+        "blended": Combine(base: "base_swapped", over: "overlay_swapped", mask: "overlay_dark"),
+
+        // Real lightness is unclamped: the brightened grime shows the top of
+        // its ranges, but keeps L · 2.6 as real lightness, which Multiply reads.
+        // Result: L · (L_grime · 2.6 / 100), the grime shifted by (8, 8)
+        "grime_light": Brighten(input: "grime", amount: 1.6),
+        "grimy": Multiply(input: "blended", by: (node: "grime_light", at: (8, 8))),
+        // L · (1 + 0.3 · L_grime / 100)
+        "lifted": Brighten(input: "grimy", amount: (from: "grime", scale: 0.3)),
+
+        // A 64x4 strip pasted at the top, not repeated down the texture
+        "strip": Gradient(width: 64, height: 4, range: "Grayscale", from: 0.9, to: 0.4),
+        "with_strip": Combine(base: "lifted", over: (node: "strip", wrap: false)),
+
+        "doubled": Scale(input: "with_strip", x: 2, y: 2),
+    },
+    outputs: {
+        "doubled": "{out}",
+    },
+)

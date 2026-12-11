@@ -1,12 +1,17 @@
 [workspace]
 resolver = "3"
 members = [
-    "dpal",
-    "dpal/editor",
-    "dpal/widgets",
-    "recolor",
-    "recolor/gui",
-    "ptransform",
-    "ptransform/gui",
-    "cmapgen",
+    "palettecore",
+    "palettecore/widgets",
+    "shade",
+    "flow",
+    "flow/gui",
+    "prism",
+    "prism/gui",
+    "fade",
 ]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
