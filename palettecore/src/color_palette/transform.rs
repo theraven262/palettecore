@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{Palette, PaletteIndex, RangeField, RangeId, RangeSelector};
+use super::{Palette, PaletteIndex, RangeId, RangeSelector};
 use crate::color::{ConvertibleColor, PaletteColor};
 use crate::error::PaletteError;
 use crate::indexed_image::{IndexedImage, Pixel};
@@ -108,25 +108,7 @@ impl Amounts {
     }
 }
 
-/// Constant lightness operations with a range selector, as used by
-/// colormap generation
-#[derive(Debug, Clone, Copy)]
-pub enum Transform {
-    Darken { amount: f32, range: RangeSelector },
-    Brighten { amount: f32, range: RangeSelector },
-    Invert { range: RangeSelector },
-}
-
 impl Palette {
-    pub fn apply_transform(&self, image: &IndexedImage, transform: Transform) -> IndexedImage {
-        let (op, amount, selector) = match transform {
-            Transform::Darken { amount, range } => (LightnessOp::Darken, amount, range),
-            Transform::Brighten { amount, range } => (LightnessOp::Brighten, amount, range),
-            Transform::Invert { range } => (LightnessOp::Invert, 0f32, range),
-        };
-        self.apply_lightness_unchecked(image, op, &Amounts::Constant(amount), selector)
-    }
-
     /// Computes each pixel's new real lightness and quantises it into the
     /// selected range
     pub fn apply_lightness(
@@ -181,10 +163,6 @@ impl Palette {
         match selector {
             RangeSelector::Own => own,
             RangeSelector::Named { range } => range,
-            RangeSelector::NamedOverride {
-                selector_field: RangeField::DarkRange,
-                fallback_range,
-            } => self.ranges.get_dark_range(own).unwrap_or(fallback_range),
         }
     }
 

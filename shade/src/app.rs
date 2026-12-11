@@ -461,12 +461,7 @@ impl App {
             return;
         }
         self.model.definitions[range].name = name.clone();
-        // Ranges that darken into this one, and steps along it, follow it
-        for definition in &mut self.model.definitions {
-            if definition.dark_name.as_deref() == Some(old.as_str()) {
-                definition.dark_name = Some(name.clone());
-            }
-        }
+        // Steps along the range follow it
         for step in &mut self.model.steps {
             rename_along(&mut step.operation, &old, &name);
         }
@@ -763,7 +758,7 @@ impl App {
         });
     }
 
-    /// The selected range's name, dark range and place among the ranges
+    /// The selected range's name and place among the ranges
     fn show_range(&mut self, ui: &mut egui::Ui) {
         let count = self.model.definitions.len();
         ui.horizontal(|ui| {
@@ -825,22 +820,6 @@ impl App {
                 if response.lost_focus() {
                     self.commit_name();
                 }
-            }
-            ui.end_row();
-
-            ui.label("Dark range").on_hover_text("the range this one darkens into instead of the global dark range");
-            let current = self.model.definitions[range].dark_name.clone();
-            let mut chosen = current.clone();
-            egui::ComboBox::from_id_salt("dark range")
-                .selected_text(current.as_deref().unwrap_or("none"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut chosen, None, "none");
-                    for definition in &self.model.definitions {
-                        ui.selectable_value(&mut chosen, Some(definition.name.clone()), &definition.name);
-                    }
-                });
-            if chosen != current {
-                self.model.definitions[range].dark_name = chosen;
             }
             ui.end_row();
 

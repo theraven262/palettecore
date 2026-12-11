@@ -19,11 +19,11 @@ pub use crate::placement::Placement;
 pub use mapping::{PaletteMapping, StoredMapping};
 pub use mask::{Mask, MaskType};
 pub use range::{
-    PaletteIndex, PaletteRange, PaletteRangeName, RangeDefinition, RangeField, RangeId,
+    PaletteIndex, PaletteRange, PaletteRangeName, RangeDefinition, RangeId,
     RangeSelector, RangeSet, StoredRange,
 };
 pub use save::ImageFormat;
-pub use transform::{Amounts, LightnessOp, SourceTransform, Transform};
+pub use transform::{Amounts, LightnessOp, SourceTransform};
 
 #[derive(Debug, Clone)]
 pub struct Palette {

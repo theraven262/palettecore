@@ -1,0 +1,8 @@
+// Every range fades with its own colors, and the invulnerability row
+// inverts every color into Grayscale
+(
+    default: (
+        falloff: Linear,
+        invuln_range: "Grayscale",
+    ),
+)

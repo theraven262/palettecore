@@ -6,12 +6,6 @@ use std::path::Path;
 
 use crate::error::{PaletteConstructionError, PaletteRetrievalError};
 
-/// Per-range field which can override the target range of a transform
-#[derive(Debug, Clone, Copy)]
-pub enum RangeField {
-    DarkRange,
-}
-
 /// Selects the range a transformed pixel is quantised into
 #[derive(Debug, Clone, Copy)]
 pub enum RangeSelector {
@@ -19,13 +13,6 @@ pub enum RangeSelector {
     Own,
     /// A fixed range, which the pixel then belongs to
     Named { range: RangeId },
-    /// The range named in `selector_field` of the pixel's own range, or
-    /// `fallback_range` when that range does not set it; the pixel then
-    /// belongs to the selected range
-    NamedOverride {
-        selector_field: RangeField,
-        fallback_range: RangeId,
-    },
 }
 
 #[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,7 +102,6 @@ pub struct StoredRange {
     colors: Vec<Vec<u32>>,
     darker: Option<Vec<Vec<u32>>>,
     lighter: Option<Vec<Vec<u32>>>,
-    dark_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,8 +112,6 @@ pub struct PaletteRange {
     /// Core colors plus those allowed when extending the range towards
     /// black or white
     members: Vec<PaletteIndex>,
-    /// Range used instead of the global dark range
-    dark_range: Option<RangeId>,
 }
 
 /// Validated range definitions: every palette index belongs to the core
@@ -146,7 +130,6 @@ pub struct RangeDefinition {
     pub core: Vec<usize>,
     pub darker: Vec<usize>,
     pub lighter: Vec<usize>,
-    pub dark_name: Option<String>,
 }
 
 impl RangeDefinition {
@@ -173,7 +156,6 @@ impl RangeDefinition {
                 core: expand(&range.colors),
                 darker: expand(range.darker.as_deref().unwrap_or_default()),
                 lighter: expand(range.lighter.as_deref().unwrap_or_default()),
-                dark_name: range.dark_name.clone(),
             })
             .collect())
     }
@@ -207,9 +189,6 @@ impl RangeDefinition {
             .iter()
             .map(|definition| {
                 let mut fields = vec![format!("    name: {}", quote(&definition.name))];
-                if let Some(dark_name) = &definition.dark_name {
-                    fields.push(format!("    dark_name: Some({})", quote(dark_name)));
-                }
                 fields.push(format!("    colors: {}", write_spans(&definition.core)));
                 if !definition.darker.is_empty() {
                     fields.push(format!("    darker: Some({})", write_spans(&definition.darker)));
@@ -249,7 +228,6 @@ impl From<&RangeDefinition> for StoredRange {
             colors: get_spans(&definition.core),
             darker: get_optional(&definition.darker),
             lighter: get_optional(&definition.lighter),
-            dark_name: definition.dark_name.clone(),
         }
     }
 }
@@ -338,18 +316,6 @@ impl RangeSet {
                     )
                 });
 
-            let dark_range = range.dark_name.as_ref().and_then(|dark_name| {
-                let found = ids
-                    .get(&PaletteRangeName::from(dark_name.as_str()))
-                    .copied();
-                if found.is_none() {
-                    problems.push(format!(
-                        "range \"{name}\": dark_name \"{dark_name}\" does not name a range"
-                    ));
-                }
-                found
-            });
-
             let mut members = core.clone();
             members.extend(darker);
             members.extend(lighter);
@@ -359,7 +325,6 @@ impl RangeSet {
                 name: name.as_str().into(),
                 core,
                 members,
-                dark_range,
             });
         }
 
@@ -456,10 +421,6 @@ impl RangeSet {
         &self.ranges[range.get_position()].members
     }
 
-    pub fn get_dark_range(&self, range: RangeId) -> Option<RangeId> {
-        self.ranges[range.get_position()].dark_range
-    }
-
     pub fn get_range_ids(&self) -> impl Iterator<Item = RangeId> + use<> {
         (0..self.ranges.len()).map(RangeId::new)
     }
@@ -490,7 +451,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("palettecore-definitions-{}.ranges", std::process::id()));
         fs::write(
             &path,
-            r#"[(name: "A", colors: [[3, 0], [9], [2, 4]], darker: Some([[7, 8]]), dark_name: Some("B")),
+            r#"[(name: "A", colors: [[3, 0], [9], [2, 4]], darker: Some([[7, 8]])),
                 (name: "B", colors: [])]"#,
         )
         .unwrap();
@@ -498,7 +459,6 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(definitions[0].core, [0, 1, 2, 3, 4, 9]);
         assert_eq!(definitions[0].get_members(), [0, 1, 2, 3, 4, 7, 8, 9]);
-        assert_eq!(definitions[0].dark_name.as_deref(), Some("B"));
         assert!(definitions[1].core.is_empty());
     }
 
@@ -510,14 +470,12 @@ mod tests {
                 core: vec![0, 1, 2, 5, 7, 8],
                 darker: vec![9],
                 lighter: vec![],
-                dark_name: Some("B".to_string()),
             },
             RangeDefinition {
                 name: "B".to_string(),
                 core: vec![3, 4, 6, 9],
                 darker: vec![],
                 lighter: vec![0, 1],
-                dark_name: None,
             },
         ];
         let source = RangeDefinition::create_source(&definitions);
@@ -548,7 +506,7 @@ mod tests {
     #[test]
     fn accepts_full_disjoint_cover() {
         let ranges = validate(
-            r#"[(name: "A", colors: [[0, 3]], dark_name: Some("B")),
+            r#"[(name: "A", colors: [[0, 3]]),
                 (name: "B", colors: [[4, 7]], darker: Some([[0, 0]]))]"#,
             8,
         )
@@ -557,7 +515,6 @@ mod tests {
         let b = ranges.get_range_id(&"B".into()).unwrap();
         assert_eq!(ranges.get_core_range(PaletteIndex::from(2u32)), a);
         assert_eq!(ranges.get_core_range(PaletteIndex::from(7u32)), b);
-        assert_eq!(ranges.get_dark_range(a), Some(b));
         assert_eq!(ranges.get_member_colors(b).len(), 5);
     }
 
@@ -578,9 +535,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_spans_names_and_references() {
+    fn rejects_bad_spans_and_names() {
         let problems = validate(
-            r#"[(name: "A", colors: [[3, 0], [0, 9], [1]], dark_name: Some("Missing")),
+            r#"[(name: "A", colors: [[3, 0], [0, 9], [1]]),
                 (name: "A", colors: [])]"#,
             4,
         )
@@ -589,7 +546,6 @@ mod tests {
         assert!(problems.contains(&"range \"A\": colors span [3, 0] is reversed".to_string()));
         assert!(problems.iter().any(|p| p.contains("exceeds the palette's 4 colors")));
         assert!(problems.iter().any(|p| p.contains("must have exactly two indices")));
-        assert!(problems.iter().any(|p| p.contains("dark_name \"Missing\"")));
         assert!(problems.contains(&"range \"A\" has no core colors".to_string()));
     }
 }

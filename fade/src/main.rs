@@ -1,54 +1,49 @@
-use clap::Parser;
-use palettecore::{
-    LoadedImage,
-    color_palette::{Palette, PaletteError},
-};
-mod colormap;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
-use crate::colormap::{Colormap, Falloff};
+use clap::Parser;
+use palettecore::{LoadedImage, color_palette::Palette};
+
+mod colormap;
+mod settings;
+
+use crate::settings::FadeSettings;
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Colormap generator")]
 struct Args {
     #[arg(short)]
-    palette_path: String,
+    palette_path: PathBuf,
     #[arg(short)]
-    definition_path: String,
+    definition_path: PathBuf,
+    /// How each range fades: a .fade file
+    #[arg(long)]
+    settings: PathBuf,
     #[arg(short)]
-    savename: String,
-    #[arg(short, long, default_value = "0")]
-    black_min_distance: Option<f32>,
-    #[arg(long, value_enum, default_value = "linear")]
-    falloff: Option<Falloff>,
-    #[arg(long, default_value = "0.25")]
-    exponent: Option<f32>,
-    #[arg(long, default_value = "0")]
-    dark_level: Option<f32>,
-    #[arg(long, default_value = "Grayscale")]
-    dark_range_name: Option<String>,
-    #[arg(long, default_value = "Grayscale")]
-    invuln_range_name: Option<String>,
+    savename: PathBuf,
 }
 
-fn main() -> Result<(), PaletteError> {
-    let args = Args::parse();
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problems) => {
+            problems.iter().for_each(|problem| eprintln!("pal-fade: {problem}"));
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let palette_array = Palette::new(
-        LoadedImage::load(&PathBuf::from(args.palette_path))?,
-        &PathBuf::from(args.definition_path),
-    )?;
-
-    Colormap::new(
-        &palette_array,
-        args.dark_range_name.unwrap().into(),
-        args.invuln_range_name.unwrap().into(),
-        args.falloff.unwrap(),
-        args.exponent.unwrap(),
-        args.dark_level.unwrap(),
-        args.black_min_distance.unwrap(),
-    )?
-    .save(&palette_array, &PathBuf::from(args.savename))?;
-
-    Ok(())
+fn run(args: Args) -> Result<(), Vec<String>> {
+    let failed = |error: palettecore::color_palette::PaletteError| vec![error.to_string()];
+    let palette = Palette::new(LoadedImage::load(&args.palette_path).map_err(failed)?, &args.definition_path)
+        .map_err(failed)?;
+    let fades = FadeSettings::load(&args.settings)
+        .map_err(|error| vec![error])?
+        .resolve(&palette)
+        .map_err(|problems| {
+            let file = args.settings.display();
+            problems.into_iter().map(|problem| format!("{file}: {problem}")).collect::<Vec<_>>()
+        })?;
+    let colormap = colormap::create_colormap(&palette, &fades).map_err(failed)?;
+    palette.save_image(&colormap, &args.savename).map_err(failed)
 }
