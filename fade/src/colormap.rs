@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use palettecore::color_palette::{IndexedImage, Palette, PaletteError, PaletteIndex, Pixel, RangeId};
 
-use crate::settings::ResolvedFade;
+use crate::settings::{ResolvedFade, ResolvedTarget};
 
 /// Rows from full brightness towards darkness
 const FADE_ROWS: usize = 32;
@@ -25,12 +25,10 @@ pub fn create_colormap(
         indices.extend(pixels.iter().map(|pixel| {
             let fade = &fades[&pixel.get_range()];
             let lightness = pixel.get_real_lightness() * (1f32 - fade.falloff.get_amount(row));
-            if lightness < fade.black_level {
-                black
-            } else if lightness < fade.dark_level {
-                get_quantised(palette, pixel, fade.dark_range, lightness)
-            } else {
-                get_quantised(palette, pixel, pixel.get_range(), lightness)
+            match fade.get_stop_target(lightness) {
+                Some(ResolvedTarget::Index(index)) => index,
+                Some(ResolvedTarget::Range(range)) => get_quantised(palette, pixel, range, lightness),
+                None => get_quantised(palette, pixel, pixel.get_range(), lightness),
             }
         }));
     }
@@ -60,7 +58,7 @@ mod tests {
     use palettecore::LoadedImage;
 
     use super::*;
-    use crate::settings::{Falloff, FadeSettings};
+    use crate::settings::{Falloff, FadeSettings, ResolvedTarget};
 
     /// Two ranges of four colors each, darkest first: grays at 0-3, reds
     /// at 4-7
@@ -103,19 +101,75 @@ mod tests {
         let gray = palette.get_range_id(&"Gray".into()).unwrap();
         let fades = FadeSettings::read(
             r#"(
-                default: (falloff: Gamma(exponent: 0.5), invuln_range: "Gray", dark_level: 30),
-                ranges: {"Red": (falloff: Linear, dark_range: "Gray", black_level: 10)},
+                default: (
+                    falloff: Gamma(exponent: 0.5),
+                    invuln_range: "Gray",
+                    stops: [(at: 10, to: Index(0)), (at: 30, to: Range("Red"))],
+                ),
+                ranges: {"Red": (falloff: Fullbright, stops: [(at: 20, to: Range("Gray"))])},
             )"#,
         )
         .unwrap()
         .resolve(&palette)
         .unwrap();
         assert_eq!(fades[&gray].falloff, Falloff::Gamma { exponent: 0.5 });
-        assert_eq!((fades[&gray].dark_range, fades[&gray].invuln_range), (gray, gray));
-        assert_eq!((fades[&gray].dark_level, fades[&gray].black_level), (30f32, 0f32));
-        assert_eq!(fades[&red].falloff, Falloff::Linear);
-        assert_eq!((fades[&red].dark_range, fades[&red].invuln_range), (gray, gray));
-        assert_eq!((fades[&red].dark_level, fades[&red].black_level), (30f32, 10f32));
+        assert_eq!(fades[&gray].invuln_range, gray);
+        assert_eq!(
+            fades[&gray].stops,
+            [(10f32, ResolvedTarget::Index(PaletteIndex::default())), (30f32, ResolvedTarget::Range(red))]
+        );
+        assert_eq!(fades[&red].falloff, Falloff::Fullbright);
+        assert_eq!(fades[&red].invuln_range, gray);
+        // A range's stops replace the default stops as a whole
+        assert_eq!(fades[&red].stops, [(20f32, ResolvedTarget::Range(gray))]);
+    }
+
+    #[test]
+    fn the_lowest_stop_above_the_lightness_decides() {
+        let palette = create_palette();
+        let fades = FadeSettings::read(r#"(default: (stops: [(at: 50, to: Range("Red")), (at: 10, to: Index(7))]))"#)
+            .unwrap()
+            .resolve(&palette)
+            .unwrap();
+        let fade = &fades[&palette.get_range_id(&"Gray".into()).unwrap()];
+        let red = palette.get_range_id(&"Red".into()).unwrap();
+        assert_eq!(fade.get_stop_target(60f32), None);
+        assert_eq!(fade.get_stop_target(50f32), None);
+        assert_eq!(fade.get_stop_target(49f32), Some(ResolvedTarget::Range(red)));
+        assert_eq!(fade.get_stop_target(9f32), Some(ResolvedTarget::Index(PaletteIndex::from(7usize))));
+    }
+
+    #[test]
+    fn problems_are_reported_with_their_place() {
+        let palette = create_palette();
+        let problems = FadeSettings::read(
+            r#"(
+                default: (stops: [(at: 20, to: Range("Blue")), (at: 20, to: Index(8))]),
+                ranges: {"Green": (), "Red": (falloff: Light(exponent: 0), invuln_range: "Nope")},
+            )"#,
+        )
+        .unwrap()
+        .resolve(&palette)
+        .unwrap_err();
+        assert_eq!(
+            problems,
+            [
+                "default: stop at 20: no range named \"Blue\"",
+                "default: stop at 20: index 8 is outside the palette's 8 colors",
+                "default: two stops at 20",
+                "ranges: no range named \"Green\"",
+                "range \"Red\": invuln_range: no range named \"Nope\"",
+                "range \"Red\": falloff exponent 0 is not above 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn fullbright_keeps_every_row_as_the_first() {
+        let palette = create_palette();
+        let rows = get_rows(&palette, r#"(ranges: {"Red": (falloff: Fullbright)})"#);
+        assert!(rows[..FADE_ROWS].iter().all(|row| row[4..] == [4, 5, 6, 7]));
+        assert_eq!(rows[FADE_ROWS - 1][..4], [0, 0, 0, 0]);
     }
 
     #[test]
@@ -135,16 +189,18 @@ mod tests {
     }
 
     #[test]
-    fn dark_range_and_black_level_apply_per_range() {
+    fn stops_apply_per_range_from_the_first_row() {
         let palette = create_palette();
         let rows = get_rows(
             &palette,
-            r#"(ranges: {"Red": (dark_range: "Gray", dark_level: 1000, invuln_range: "Gray"), "Gray": (black_level: 1000)})"#,
+            r#"(ranges: {
+                "Red": (stops: [(at: 1000, to: Range("Gray"))], invuln_range: "Gray"),
+                "Gray": (stops: [(at: 1000, to: Index(5))]),
+            })"#,
         );
-        // Every gray is below the black level, every red below the dark
-        // level from the first row on
+        // Every color is below the stops from the first row on
         for row in &rows[..FADE_ROWS] {
-            assert_eq!(row[..4], [0, 0, 0, 0]);
+            assert_eq!(row[..4], [5, 5, 5, 5]);
             assert!(row[4..].iter().all(|index| *index < 4), "{row:?}");
         }
         assert!(rows[FADE_ROWS][4..].iter().all(|index| *index < 4));

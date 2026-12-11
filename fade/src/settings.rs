@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use palettecore::color_palette::{Palette, PaletteRangeName, RangeId};
+use palettecore::color_palette::{Palette, PaletteIndex, PaletteRangeName, RangeId};
 use serde::{Deserialize, Serialize};
 
 /// How the darkening grows over the fade rows, from none in the first row
@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Falloff {
+    /// Never darkens: the colors stay as bright as they are in every row
+    Fullbright,
     /// Darkens lightness evenly from row to row
     Linear,
     /// Darkens lightness by the row's position raised to `exponent`
@@ -29,11 +31,30 @@ impl Falloff {
     /// 0 (unchanged) to 1 (black)
     pub fn get_amount(&self, row: usize) -> f32 {
         match self {
+            Falloff::Fullbright => 0f32,
             Falloff::Linear => row as f32 / 31f32,
             Falloff::Gamma { exponent } => (row as f32 / 31f32).powf(*exponent),
             Falloff::Light { exponent } => 1f32 - (1f32 - row as f32 / 32f32).powf(*exponent),
         }
     }
+}
+
+/// Where a darkened color below a stop is taken from
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StopTarget {
+    /// The member of the named range nearest to the darkened lightness
+    Range(String),
+    /// Always this palette index
+    Index(usize),
+}
+
+/// A darkened color with a perceived lightness below `at` (0 to 100) is
+/// taken from `to`, unless a lower stop is below it too
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stop {
+    pub at: f32,
+    pub to: StopTarget,
 }
 
 /// Settings of one range, or the defaults of every range; a setting left
@@ -45,18 +66,11 @@ pub struct RangeFade {
     /// Built in: Linear
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub falloff: Option<Falloff>,
-    /// The range that darkened colors below `dark_level` are taken from.
-    /// Built in: the range itself
+    /// In any order; a range's own list replaces the default list as a
+    /// whole. Built in: none, every darkened color comes from the range
+    /// itself
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dark_range: Option<String>,
-    /// Perceived lightness (0 to 100) below which a darkened color is
-    /// taken from the dark range. Built in: 0, never
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dark_level: Option<f32>,
-    /// Perceived lightness (0 to 100) below which a darkened color becomes
-    /// palette index 0. Built in: 0, never
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub black_level: Option<f32>,
+    pub stops: Option<Vec<Stop>>,
     /// The range that the inverted colors of the invulnerability row are
     /// taken from. Built in: the range itself
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,14 +88,31 @@ pub struct FadeSettings {
     pub ranges: IndexMap<String, RangeFade>,
 }
 
-/// Every setting of one range, with range names checked against a palette
+/// A stop's target checked against a palette
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResolvedTarget {
+    Range(RangeId),
+    Index(PaletteIndex),
+}
+
+/// Every setting of one range, with names and indices checked against a
+/// palette
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedFade {
     pub falloff: Falloff,
-    pub dark_range: RangeId,
-    pub dark_level: f32,
-    pub black_level: f32,
+    /// Lowest first
+    pub stops: Vec<(f32, ResolvedTarget)>,
     pub invuln_range: RangeId,
+}
+
+impl ResolvedFade {
+    /// The target of the lowest stop above `lightness`, if any
+    pub fn get_stop_target(&self, lightness: f32) -> Option<ResolvedTarget> {
+        self.stops
+            .iter()
+            .find(|(at, _)| lightness < *at)
+            .map(|(_, target)| *target)
+    }
 }
 
 impl FadeSettings {
@@ -100,8 +131,8 @@ impl FadeSettings {
     }
 
     /// The settings of every range of `palette`, or every problem found:
-    /// names that are not ranges of the palette and exponents that are not
-    /// above 0
+    /// names that are not ranges of the palette, indices outside it, stops
+    /// at the same lightness and exponents that are not above 0
     pub fn resolve(&self, palette: &Palette) -> Result<HashMap<RangeId, ResolvedFade>, Vec<String>> {
         let range_set = palette.get_range_set();
         let mut problems = vec![];
@@ -123,17 +154,19 @@ impl FadeSettings {
             .get_range_ids()
             .map(|range| {
                 let own = overrides.get(&range);
-                let get = |get: fn(&Checked) -> Option<RangeId>| own.and_then(get).or(get(&default)).unwrap_or(range);
-                let get_level = |get: fn(&Checked) -> Option<f32>| own.and_then(get).or(get(&default)).unwrap_or(0f32);
                 let fade = ResolvedFade {
                     falloff: own
                         .and_then(|fade| fade.falloff)
                         .or(default.falloff)
                         .unwrap_or(Falloff::Linear),
-                    dark_range: get(|fade| fade.dark_range),
-                    dark_level: get_level(|fade| fade.dark_level),
-                    black_level: get_level(|fade| fade.black_level),
-                    invuln_range: get(|fade| fade.invuln_range),
+                    stops: own
+                        .and_then(|fade| fade.stops.clone())
+                        .or(default.stops.clone())
+                        .unwrap_or_default(),
+                    invuln_range: own
+                        .and_then(|fade| fade.invuln_range)
+                        .or(default.invuln_range)
+                        .unwrap_or(range),
                 };
                 (range, fade)
             })
@@ -142,27 +175,62 @@ impl FadeSettings {
     }
 }
 
-/// One `RangeFade` with its range names looked up
+/// One `RangeFade` with its names and indices checked
 struct Checked {
     falloff: Option<Falloff>,
-    dark_range: Option<RangeId>,
-    dark_level: Option<f32>,
-    black_level: Option<f32>,
+    stops: Option<Vec<(f32, ResolvedTarget)>>,
     invuln_range: Option<RangeId>,
 }
 
 impl Checked {
     fn create(fade: &RangeFade, place: &str, palette: &Palette, problems: &mut Vec<String>) -> Self {
-        let mut find = |name: &Option<String>, field: &str| {
-            let name = name.as_ref()?;
-            let found = palette.get_range_set().get_range_id(&PaletteRangeName::from(name.as_str())).ok();
+        let find = |name: &str, field: &str, problems: &mut Vec<String>| {
+            let found = palette.get_range_set().get_range_id(&PaletteRangeName::from(name)).ok();
             if found.is_none() {
                 problems.push(format!("{place}: {field}: no range named \"{name}\""));
             }
             found
         };
-        let dark_range = find(&fade.dark_range, "dark_range");
-        let invuln_range = find(&fade.invuln_range, "invuln_range");
+        let invuln_range = fade
+            .invuln_range
+            .as_ref()
+            .and_then(|name| find(name, "invuln_range", problems));
+        let stops = fade.stops.as_ref().map(|stops| {
+            let mut resolved: Vec<(f32, ResolvedTarget)> = stops
+                .iter()
+                .filter_map(|stop| {
+                    let target = match &stop.to {
+                        StopTarget::Range(name) => {
+                            ResolvedTarget::Range(find(name, &format!("stop at {}", stop.at), problems)?)
+                        }
+                        StopTarget::Index(index) if *index < palette.len() => {
+                            ResolvedTarget::Index(PaletteIndex::from(*index))
+                        }
+                        StopTarget::Index(index) => {
+                            problems.push(format!(
+                                "{place}: stop at {}: index {index} is outside the palette's {} colors",
+                                stop.at,
+                                palette.len()
+                            ));
+                            return None;
+                        }
+                    };
+                    Some((stop.at, target))
+                })
+                .collect();
+            resolved.sort_by(|a, b| a.0.total_cmp(&b.0));
+            resolved
+        });
+        if let Some(stops) = &fade.stops {
+            let mut ats: Vec<f32> = stops.iter().map(|stop| stop.at).collect();
+            ats.sort_by(f32::total_cmp);
+            ats.windows(2)
+                .filter(|pair| pair[0] == pair[1])
+                .for_each(|pair| problems.push(format!("{place}: two stops at {}", pair[0])));
+            ats.iter()
+                .filter(|at| !at.is_finite())
+                .for_each(|at| problems.push(format!("{place}: stop at {at} is not a number")));
+        }
         if let Some(Falloff::Gamma { exponent } | Falloff::Light { exponent }) = fade.falloff
             && exponent <= 0f32
         {
@@ -170,9 +238,7 @@ impl Checked {
         }
         Checked {
             falloff: fade.falloff,
-            dark_range,
-            dark_level: fade.dark_level,
-            black_level: fade.black_level,
+            stops,
             invuln_range,
         }
     }
