@@ -27,17 +27,34 @@ pub struct StopLine {
     pub editable: bool,
 }
 
+/// The fog's first and last rows as the chart draws them
+pub struct FogLines {
+    pub start: usize,
+    pub end: usize,
+    /// Set by the entry edited, so they can be dragged; otherwise dashed
+    pub editable: bool,
+}
+
+/// Which row of the fog
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FogEdge {
+    Start,
+    End,
+}
+
 #[derive(Default)]
 pub struct ChartResponse {
     /// The color (palette index) and row of the mark under the pointer
     pub hovered: Option<(usize, usize)>,
     /// A stop dragged to a new lightness, by its position in the list
     pub moved: Option<(usize, f32)>,
+    /// A fog row dragged to another row
+    pub moved_fog: Option<(FogEdge, usize)>,
 }
 
 /// Draws the chart of `range` (a position in `loaded.names`) in the rest
 /// of `ui`; `highlighted` is a palette index drawn above the others, `fog`
-/// the range's fog start and end rows, marked when given
+/// the range's fog rows, marked when it has fog
 pub fn show_chart(
     ui: &mut egui::Ui,
     loaded: &Loaded,
@@ -45,7 +62,7 @@ pub fn show_chart(
     range: usize,
     stops: &[StopLine],
     highlighted: Option<usize>,
-    fog: Option<(usize, usize)>,
+    fog: Option<FogLines>,
 ) -> ChartResponse {
     let mut result = ChartResponse::default();
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -80,11 +97,34 @@ pub fn show_chart(
         painter.text(Pos2::new(get_x(row), plot.bottom() + 3f32), Align2::CENTER_TOP, row.to_string(), font.clone(), LABEL_COLOR);
     }
 
-    if let Some((start, end)) = fog {
-        for (row, label) in [(start, "fog from"), (end, "fog full")] {
+    if let Some(fog) = &fog {
+        for (edge, row, label) in [(FogEdge::Start, fog.start, "fog from"), (FogEdge::End, fog.end, "fog full")] {
             let x = get_x(row);
+            let mut hovered = false;
+            if fog.editable {
+                let band = Rect::from_x_y_ranges((x - REACH)..=(x + REACH), plot.y_range());
+                let handle = ui.interact(band, ui.scope_id().with(("fog", label)), Sense::drag());
+                hovered = handle.hovered() || handle.dragged();
+                if hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if handle.dragged()
+                    && let Some(pointer) = handle.interact_pointer_pos()
+                {
+                    let row = ((pointer.x - plot.left()) / column - 0.5f32).round().clamp(0f32, (FADE_ROWS - 1) as f32);
+                    result.moved_fog = Some((edge, row as usize));
+                }
+            }
             let ends = [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())];
-            painter.extend(Shape::dashed_line(&ends, Stroke::new(1.5f32, FOG_COLOR), 6f32, 4f32));
+            let stroke = Stroke::new(if hovered { 2.5f32 } else { 1.5f32 }, FOG_COLOR);
+            match fog.editable {
+                true => {
+                    painter.line_segment(ends, stroke);
+                }
+                false => {
+                    painter.extend(Shape::dashed_line(&ends, stroke, 6f32, 4f32));
+                }
+            }
             painter.text(Pos2::new(x + 3f32, plot.top()), Align2::LEFT_TOP, label, font.clone(), FOG_COLOR);
         }
     }

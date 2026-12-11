@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 
 use palettecore::palette_edit::{Operation, Setting, Step};
 use eframe::egui;
+use palettecore_widgets::edit_oklch_rgb8;
 
 use crate::app::ERROR_COLOR;
 use crate::model::{Model, Tool};
@@ -118,7 +119,7 @@ fn show_settings(ui: &mut egui::Ui, model: &mut Model, position: usize) {
             }
             Operation::Tint { color, amount, keep_lightness } => {
                 ui.label("Color");
-                ui.color_edit_button_srgb(color);
+                ui.vertical(|ui| edit_oklch_rgb8(ui, egui::Id::unique(("tint color", position)), color));
                 ui.end_row();
                 edit_setting(ui, "Amount", amount, ranges, 0f32..=1f32);
                 edit_keep_lightness(ui, keep_lightness);
@@ -129,13 +130,13 @@ fn show_settings(ui: &mut egui::Ui, model: &mut Model, position: usize) {
                 ui.end_row();
                 let mut removed = None;
                 for (index, color) in colors.iter_mut() {
-                    ui.label(format!("index {index}"));
                     ui.horizontal(|ui| {
-                        ui.color_edit_button_srgb(color);
-                        if ui.small_button("✕").clicked() {
+                        ui.label(format!("index {index}"));
+                        if ui.small_button("✕").on_hover_text("stop replacing this index").clicked() {
                             removed = Some(*index);
                         }
                     });
+                    ui.vertical(|ui| edit_oklch_rgb8(ui, egui::Id::unique(("replace color", position, *index)), color));
                     ui.end_row();
                 }
                 if let Some(index) = removed {

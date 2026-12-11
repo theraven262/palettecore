@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use pal_fade::colormap::{Cell, FADE_ROWS, INVULN_ROW, ROWS, create_cells, create_colormap};
-use pal_fade::settings::{FadeSettings, ResolvedFade, ResolvedTarget};
+use pal_fade::settings::{FadeSettings, FogSetting, ResolvedFade, ResolvedTarget};
 use palettecore::color_palette::{PaletteIndex, RangeId};
 use palettecore_widgets::{History, ImageGroup, ImageLayer, ImageView, Watched, show_fixed_rows};
 use serde::{Deserialize, Serialize};
 
 use crate::Cli;
-use crate::chart::StopLine;
+use crate::chart::{FogEdge, FogLines, StopLine};
 use crate::document::{Document, Loaded};
 use crate::preview::Preview;
 use crate::edit::{ERROR_COLOR, paint_swatch};
@@ -623,6 +623,7 @@ impl App {
         let charted = self.charted.as_ref().and_then(|name| loaded.names.iter().position(|other| other == name));
         let (stops, edited) = self.get_stop_lines();
         let mut moved = None;
+        let mut moved_fog = None;
         // The chart takes the room above the colormap
         match &self.charted {
             Some(name) => ui.strong(format!("How {name} fades")),
@@ -633,13 +634,11 @@ impl App {
         ui.separator();
         if let Some(range) = charted {
             let highlighted = shown.map(|(column, _)| column);
-            let fog = match (&self.fades, self.show_fog) {
-                (Ok(fades), true) => fades[&loaded.ids[range]].fog.map(|fog| (fog.start, fog.end)),
-                _ => None,
-            };
+            let fog = self.get_fog_lines();
             let response = crate::chart::show_chart(ui, loaded, &self.cells, range, &stops, highlighted, fog);
             hovered = hovered.or(response.hovered);
             moved = response.moved;
+            moved_fog = response.moved_fog;
         }
         self.hovered = hovered;
         if let Some(name) = picked {
@@ -648,6 +647,54 @@ impl App {
         if let Some((position, at)) = moved {
             self.move_stop(edited.as_deref(), position, at);
         }
+        if let Some((edge, row)) = moved_fog {
+            self.move_fog(edge, row);
+        }
+    }
+
+    /// The entry whose fog applies to the charted range, None for the
+    /// defaults, and that fog's rows; nothing when the range has no fog
+    fn get_fog_owner(&self) -> Option<(Option<String>, usize, usize)> {
+        let charted = self.charted.as_ref()?;
+        let own = self.document.ranges.get(charted).and_then(|fade| fade.fog);
+        let (owner, fog) = match own {
+            Some(fog) => (Some(charted.clone()), fog),
+            None => (None, self.document.default.fog?),
+        };
+        match fog {
+            FogSetting::Fog { start, end, .. } => Some((owner, start, end)),
+            FogSetting::Off => None,
+        }
+    }
+
+    fn get_fog_lines(&self) -> Option<FogLines> {
+        let (owner, start, end) = self.get_fog_owner()?;
+        Some(FogLines {
+            start,
+            end,
+            editable: owner == self.selected,
+        })
+    }
+
+    /// Moves the start or end row of the fog of the entry edited, keeping
+    /// the start no later than the end
+    fn move_fog(&mut self, edge: FogEdge, row: usize) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let Some((owner, _, _)) = self.get_fog_owner() else {
+            return;
+        };
+        let mut fade = self.document.get_fade(owner.as_deref());
+        let Some(FogSetting::Fog { start, end, .. }) = &mut fade.fog else {
+            return;
+        };
+        match edge {
+            FogEdge::Start => *start = row.min(*end),
+            FogEdge::End => *end = row.max(*start),
+        }
+        let names = loaded.names.clone();
+        self.document.set_fade(owner.as_deref(), fade, &names);
     }
 
     /// The stops that apply to the charted range, editable when the entry
