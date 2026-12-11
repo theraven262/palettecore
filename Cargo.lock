@@ -2815,6 +2815,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pal-fade-gui"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "eframe",
+ "indexmap",
+ "pal-fade",
+ "palettecore",
+ "palettecore-widgets",
+ "rfd",
+ "serde",
+]
+
+[[package]]
 name = "pal-flow"
 version = "0.1.0"
 dependencies = [

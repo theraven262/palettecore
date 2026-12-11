@@ -64,28 +64,53 @@ pub struct Stop {
 #[serde(deny_unknown_fields)]
 pub struct RangeFade {
     /// Built in: Linear
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub falloff: Option<Falloff>,
     /// In any order; a range's own list replaces the default list as a
     /// whole. Built in: none, every darkened color comes from the range
     /// itself
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub stops: Option<Vec<Stop>>,
     /// The range that the inverted colors of the invulnerability row are
     /// taken from. Built in: the range itself
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub invuln_range: Option<String>,
 }
 
-/// The contents of a `.fade` file
+/// The contents of a `.fade` file. Paths are relative to the file
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FadeSettings {
-    #[serde(default)]
+    /// The palette image
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
+    pub palette: Option<String>,
+    /// The palette's range definitions
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
+    pub definitions: Option<String>,
+    /// Where the colormap is written
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "RangeFade::is_empty")]
     pub default: RangeFade,
     /// Settings of single ranges, by range name, overriding the defaults
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub ranges: IndexMap<String, RangeFade>,
+}
+
+/// Writes a present optional value as the value itself, as `read` takes
+/// it; absent ones are skipped
+fn write_inner<T: Serialize, S: serde::Serializer>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => value.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+impl RangeFade {
+    /// Whether it sets nothing
+    pub fn is_empty(&self) -> bool {
+        *self == RangeFade::default()
+    }
 }
 
 /// A stop's target checked against a palette
@@ -106,12 +131,9 @@ pub struct ResolvedFade {
 }
 
 impl ResolvedFade {
-    /// The target of the lowest stop above `lightness`, if any
-    pub fn get_stop_target(&self, lightness: f32) -> Option<ResolvedTarget> {
-        self.stops
-            .iter()
-            .find(|(at, _)| lightness < *at)
-            .map(|(_, target)| *target)
+    /// The lowest stop above `lightness` and its target, if any
+    pub fn get_stop(&self, lightness: f32) -> Option<(f32, ResolvedTarget)> {
+        self.stops.iter().find(|(at, _)| lightness < *at).copied()
     }
 }
 
@@ -119,6 +141,18 @@ impl FadeSettings {
     pub fn load(path: &Path) -> Result<Self, String> {
         let source = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
         FadeSettings::read(&source).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        fs::write(path, self.create_source()?).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// The text of a `.fade` file, which `read` reads back
+    pub fn create_source(&self) -> Result<String, String> {
+        let config = ron::ser::PrettyConfig::new().struct_names(false);
+        ron::ser::to_string_pretty(self, config)
+            .map(|source| source + "\n")
+            .map_err(|error| error.to_string())
     }
 
     /// Reads the text of a `.fade` file; optional settings are written
@@ -240,6 +274,42 @@ impl Checked {
             falloff: fade.falloff,
             stops,
             invuln_range,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_settings_read_back_unchanged() {
+        let settings = FadeSettings::read(
+            r#"(
+                palette: "../palettes/doom.png",
+                definitions: "doom.ranges",
+                default: (falloff: Light(exponent: 0.45), invuln_range: "Grayscale"),
+                ranges: {
+                    "Red": (stops: [(at: 35, to: Range("DullRed")), (at: 5, to: Index(0))]),
+                    "Blue": (falloff: Fullbright),
+                },
+            )"#,
+        )
+        .unwrap();
+        let source = settings.create_source().unwrap();
+        assert!(!source.contains("Some("), "{source}");
+        assert!(source.contains(r#"palette: "../palettes/doom.png""#), "{source}");
+        assert!(!source.contains("output"), "{source}");
+        assert_eq!(FadeSettings::read(&source).unwrap(), settings);
+        assert_eq!(FadeSettings::default().create_source().unwrap(), "()\n");
+    }
+
+    #[test]
+    fn shipped_settings_are_read() {
+        for name in ["doom", "heretic", "hexen", "hexen2", "strife"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("settings/{name}.fade"));
+            let settings = FadeSettings::load(&path).unwrap();
+            assert_eq!(settings.default.invuln_range.as_deref(), Some("Grayscale"), "{name}");
         }
     }
 }

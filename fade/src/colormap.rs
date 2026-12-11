@@ -5,40 +5,81 @@ use palettecore::color_palette::{IndexedImage, Palette, PaletteError, PaletteInd
 use crate::settings::{ResolvedFade, ResolvedTarget};
 
 /// Rows from full brightness towards darkness
-const FADE_ROWS: usize = 32;
+pub const FADE_ROWS: usize = 32;
+/// The row of the invulnerability effect
+pub const INVULN_ROW: usize = FADE_ROWS;
 /// The fade rows, the invulnerability row and a row of index 0
 pub const ROWS: usize = FADE_ROWS + 2;
 
-/// A Doom-style colormap: one column per palette index and `ROWS` rows,
-/// each pixel the index that palette index becomes in that row. `fades`
-/// holds the settings of every range of `palette`
+/// What one palette index becomes in one row of a colormap, and why
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cell {
+    /// The perceived lightness aimed for: darkened in the fade rows,
+    /// inverted in the invulnerability row, 0 in the last row
+    pub lightness: f32,
+    /// The stop below which `lightness` lies, which chose `index`
+    pub stop: Option<(f32, ResolvedTarget)>,
+    /// The range `index` was looked up in; None when a stop or the last
+    /// row gives an index directly
+    pub range: Option<RangeId>,
+    pub index: PaletteIndex,
+}
+
+/// Every cell of a Doom-style colormap, row by row: one column per palette
+/// index and `ROWS` rows. `fades` holds the settings of every range of
+/// `palette`
+pub fn create_cells(palette: &Palette, fades: &HashMap<RangeId, ResolvedFade>) -> Vec<Cell> {
+    let own = palette.create_own_indexed_image();
+    let pixels = own.get_pixels();
+    (0..ROWS)
+        .flat_map(|row| pixels.iter().map(move |pixel| create_cell(palette, &fades[&pixel.get_range()], pixel, row)))
+        .collect()
+}
+
+/// What `pixel`, a color of the palette as `create_own_indexed_image` gives
+/// it, becomes in `row`; `fade` holds the settings of its range
+pub fn create_cell(palette: &Palette, fade: &ResolvedFade, pixel: &Pixel, row: usize) -> Cell {
+    let quantise = |range: RangeId, lightness: f32, stop| Cell {
+        lightness,
+        stop,
+        range: Some(range),
+        index: get_quantised(palette, pixel, range, lightness),
+    };
+    match row {
+        0..FADE_ROWS => {
+            let lightness = pixel.get_real_lightness() * (1f32 - fade.falloff.get_amount(row));
+            match fade.get_stop(lightness) {
+                Some((at, ResolvedTarget::Index(index))) => Cell {
+                    lightness,
+                    stop: Some((at, ResolvedTarget::Index(index))),
+                    range: None,
+                    index,
+                },
+                Some((at, ResolvedTarget::Range(range))) => {
+                    quantise(range, lightness, Some((at, ResolvedTarget::Range(range))))
+                }
+                None => quantise(pixel.get_range(), lightness, None),
+            }
+        }
+        INVULN_ROW => quantise(fade.invuln_range, 100f32 - pixel.get_real_lightness(), None),
+        // Index 0 is black in the palettes of the games colormaps are made for
+        _ => Cell {
+            lightness: 0f32,
+            stop: None,
+            range: None,
+            index: PaletteIndex::default(),
+        },
+    }
+}
+
+/// The colormap as an image of palette indices
 pub fn create_colormap(
     palette: &Palette,
     fades: &HashMap<RangeId, ResolvedFade>,
 ) -> Result<IndexedImage, PaletteError> {
-    let own = palette.create_own_indexed_image();
-    let pixels = own.get_pixels();
-    // Index 0 is black in the palettes of the games colormaps are made for
-    let black = PaletteIndex::default();
-    let mut indices = Vec::with_capacity(pixels.len() * ROWS);
-    for row in 0..FADE_ROWS {
-        indices.extend(pixels.iter().map(|pixel| {
-            let fade = &fades[&pixel.get_range()];
-            let lightness = pixel.get_real_lightness() * (1f32 - fade.falloff.get_amount(row));
-            match fade.get_stop_target(lightness) {
-                Some(ResolvedTarget::Index(index)) => index,
-                Some(ResolvedTarget::Range(range)) => get_quantised(palette, pixel, range, lightness),
-                None => get_quantised(palette, pixel, pixel.get_range(), lightness),
-            }
-        }));
-    }
-    indices.extend(pixels.iter().map(|pixel| {
-        let fade = &fades[&pixel.get_range()];
-        get_quantised(palette, pixel, fade.invuln_range, 100f32 - pixel.get_real_lightness())
-    }));
-    indices.extend(std::iter::repeat_n(black, pixels.len()));
-    let indices: Vec<Option<PaletteIndex>> = indices.into_iter().map(Some).collect();
-    palette.create_indexed_image(pixels.len(), ROWS, &indices)
+    let indices: Vec<Option<PaletteIndex>> =
+        create_cells(palette, fades).iter().map(|cell| Some(cell.index)).collect();
+    palette.create_indexed_image(palette.len(), ROWS, &indices)
 }
 
 /// The member of `range` nearest to `lightness`; a color left unchanged
@@ -133,10 +174,10 @@ mod tests {
             .unwrap();
         let fade = &fades[&palette.get_range_id(&"Gray".into()).unwrap()];
         let red = palette.get_range_id(&"Red".into()).unwrap();
-        assert_eq!(fade.get_stop_target(60f32), None);
-        assert_eq!(fade.get_stop_target(50f32), None);
-        assert_eq!(fade.get_stop_target(49f32), Some(ResolvedTarget::Range(red)));
-        assert_eq!(fade.get_stop_target(9f32), Some(ResolvedTarget::Index(PaletteIndex::from(7usize))));
+        assert_eq!(fade.get_stop(60f32), None);
+        assert_eq!(fade.get_stop(50f32), None);
+        assert_eq!(fade.get_stop(49f32), Some((50f32, ResolvedTarget::Range(red))));
+        assert_eq!(fade.get_stop(9f32), Some((10f32, ResolvedTarget::Index(PaletteIndex::from(7usize)))));
     }
 
     #[test]

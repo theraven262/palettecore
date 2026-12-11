@@ -9,6 +9,7 @@ members = [
     "prism",
     "prism/gui",
     "fade",
+    "fade/gui",
 ]
 
 [workspace.package]

@@ -1,7 +1,7 @@
 //! Window state: files loaded, edited, saved and reloaded when they change
 //! on disk, and the history of edits
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use palettecore::LoadedImage;
@@ -9,7 +9,7 @@ use palettecore::color_palette::{PaletteConstructionError, PaletteError, RangeDe
 use palettecore::palette_edit::{Operation, PaletteEdit, PaletteFormat, Setting, Step, save_colors};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
 
-use palettecore_widgets::{History, Watched, get_modified, show_fixed_rows};
+use palettecore_widgets::{History, Watched, get_modified, get_relative, show_fixed_rows};
 
 use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
 use crate::preview::{Preview, read_image};
@@ -47,21 +47,6 @@ const COLOR_TOOLS: [ToolEntry; 2] = [
     SELECT,
     (Tool::Weight, Key::W, "Weight", "paint the selected step's weights with the brush"),
 ];
-
-/// `path` as seen from `directory`, with forward slashes, so saved files
-/// hold no absolute paths
-fn get_relative(path: &Path, directory: &Path) -> String {
-    let path: Vec<Component> = path.components().collect();
-    let directory: Vec<Component> = directory.components().collect();
-    let common = path.iter().zip(&directory).take_while(|(a, b)| a == b).count();
-    if common == 0 {
-        return path.iter().collect::<PathBuf>().to_string_lossy().replace('\\', "/");
-    }
-    let parts: Vec<String> = std::iter::repeat_n("..".to_string(), directory.len() - common)
-        .chain(path[common..].iter().map(|part| part.as_os_str().to_string_lossy().to_string()))
-        .collect();
-    parts.join("/")
-}
 
 fn get_mark(dirty: bool) -> &'static str {
     match dirty {
@@ -999,18 +984,5 @@ impl eframe::App for App {
         self.finish_frame(start, shown, held);
         let ctx = ui.ctx().clone();
         self.show_pending(&ctx);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saved_paths_are_relative() {
-        let directory = Path::new("/projects/doom/edits");
-        assert_eq!(get_relative(Path::new("/projects/doom/edits/out.png"), directory), "out.png");
-        assert_eq!(get_relative(Path::new("/projects/doom/luts/doom.png"), directory), "../luts/doom.png");
-        assert_eq!(get_relative(Path::new("/projects/doom/edits/sub/a.ranges"), directory), "sub/a.ranges");
     }
 }
