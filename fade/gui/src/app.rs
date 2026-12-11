@@ -825,7 +825,9 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(420f32)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Content wider than the panel scrolls rather than
+                    // widening it
+                    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                         crate::edit::show_entry(ui, &mut self.document, self.selected.as_deref(), loaded);
                     });
                 });

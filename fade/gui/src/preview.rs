@@ -277,7 +277,7 @@ pub fn show_preview(
         }
         Tab::Textures => {
             ui.push_id("textures", |ui| preview.textures.show_controls(ui, &read_texture));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Light row");
                 ui.add(egui::Slider::new(&mut preview.row, 0..=ROWS - 1))
                     .on_hover_text("the colormap row the textures are shown at");

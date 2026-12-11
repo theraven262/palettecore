@@ -53,64 +53,50 @@ impl Channel {
     }
 }
 
-/// `color` brought inside sRGB after `channel` was changed: that channel
-/// moves to the nearest value inside, and where it has none, chroma is
-/// reduced until the color fits
-fn snap_into_gamut(color: OklchColor, channel: Channel) -> OklchColor {
+/// `color` brought inside sRGB along `channel` alone: that channel moved
+/// to the nearest value inside, the others kept; None where no value of the
+/// channel fits
+fn snap_into_gamut(color: OklchColor, channel: Channel) -> Option<OklchColor> {
     if is_in_gamut(color) {
-        return color;
+        return Some(color);
     }
     let (low, high) = channel.get_range();
     let wanted = channel.get(&color);
     let nearest = (0..=SNAP_SAMPLES)
         .map(|sample| low + (high - low) * sample as f32 / SNAP_SAMPLES as f32)
         .filter(|value| is_in_gamut(channel.set(color, *value)))
-        .min_by(|a, b| (a - wanted).abs().total_cmp(&(b - wanted).abs()));
-    if let Some(inside) = nearest {
-        // Closer to the edge between the sample inside and the wanted value
-        let (mut inside, mut outside) = (inside, wanted);
-        for _ in 0..20 {
-            let middle = (inside + outside) / 2f32;
-            match is_in_gamut(channel.set(color, middle)) {
-                true => inside = middle,
-                false => outside = middle,
-            }
-        }
-        return channel.set(color, inside);
-    }
-    let (mut inside, mut outside) = (0f32, color.c);
-    for _ in 0..24 {
+        .min_by(|a, b| (a - wanted).abs().total_cmp(&(b - wanted).abs()))?;
+    // Closer to the edge between the sample inside and the wanted value
+    let (mut inside, mut outside) = (nearest, wanted);
+    for _ in 0..20 {
         let middle = (inside + outside) / 2f32;
-        match is_in_gamut(OklchColor { c: middle, ..color }) {
+        match is_in_gamut(channel.set(color, middle)) {
             true => inside = middle,
             false => outside = middle,
         }
     }
-    OklchColor { c: inside, ..color }
+    Some(channel.set(color, inside))
 }
 
 /// An Oklch color picker: a swatch, then lightness, chroma and hue, each a
 /// strip showing what changing it alone gives, to click or drag on, with a
-/// number beside it. Parts of a strip outside sRGB are left out, and a
-/// value chosen there snaps to the nearest one inside. True when the
-/// color changed
+/// number beside it. Parts of a strip outside sRGB are left out: a value
+/// chosen there becomes the nearest one inside along that channel, which is
+/// where the handle stays, and the other channels never change. True when
+/// the color changed
 pub fn edit_oklch(ui: &mut egui::Ui, color: &mut OklchColor) -> bool {
     let before = *color;
-    let mut changed = None;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(52f32), Sense::hover());
         ui.painter().rect_filled(rect, 3f32, get_oklch_color32(*color));
         ui.vertical(|ui| {
-            for (channel, label, speed) in [(Channel::L, "L", 0.002), (Channel::C, "C", 0.001), (Channel::H, "H", 0.5)] {
-                if edit_channel(ui, label, color, channel, speed) {
-                    changed = Some(channel);
-                }
+            for (channel, label, speed, decimals) in
+                [(Channel::L, "L", 0.002, 3), (Channel::C, "C", 0.001, 3), (Channel::H, "H", 0.5, 1)]
+            {
+                edit_channel(ui, label, color, channel, speed, decimals);
             }
         });
     });
-    if let Some(channel) = changed {
-        *color = snap_into_gamut(*color, channel);
-    }
     if !is_in_gamut(*color) {
         ui.weak("outside sRGB: shown clipped");
     }
@@ -138,9 +124,9 @@ pub fn edit_oklch_rgb8(ui: &mut egui::Ui, id: Id, rgb: &mut [u8; 3]) -> bool {
 }
 
 /// A strip of what `channel` alone would give, painted only inside sRGB,
-/// with a marker at the value, and the value as a number; true when it
-/// changed
-fn edit_channel(ui: &mut egui::Ui, label: &str, color: &mut OklchColor, channel: Channel, speed: f64) -> bool {
+/// with a marker at the value, and the value as a number with a fixed
+/// count of decimals, so its width never changes
+fn edit_channel(ui: &mut egui::Ui, label: &str, color: &mut OklchColor, channel: Channel, speed: f64, decimals: usize) {
     let (low, high) = channel.get_range();
     let current = *color;
     let mut value = channel.get(color);
@@ -169,10 +155,13 @@ fn edit_channel(ui: &mut egui::Ui, label: &str, color: &mut OklchColor, channel:
         {
             value = low + ((pointer.x - rect.left()) / rect.width()).clamp(0f32, 1f32) * (high - low);
         }
-        ui.add(DragValue::new(&mut value).range(low..=high).speed(speed).max_decimals(3));
+        ui.add(DragValue::new(&mut value).range(low..=high).speed(speed).fixed_decimals(decimals));
     });
-    *color = channel.set(*color, value);
-    value != before
+    if value != before
+        && let Some(snapped) = snap_into_gamut(channel.set(*color, value), channel)
+    {
+        *color = snapped;
+    }
 }
 
 #[cfg(test)]
@@ -180,22 +169,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn values_outside_srgb_snap_to_the_nearest_inside() {
+    fn values_outside_srgb_snap_along_their_channel_only() {
         // Chroma beyond what this lightness and hue allow comes back to the
         // edge
-        let snapped = snap_into_gamut(OklchColor { l: 0.7, c: 0.35, h: 250f32 }, Channel::C);
+        let snapped = snap_into_gamut(OklchColor { l: 0.7, c: 0.35, h: 250f32 }, Channel::C).unwrap();
         assert!(is_in_gamut(snapped));
-        assert!(snapped.c > 0.1 && snapped.c < 0.35, "{snapped:?}");
+        assert!(snapped.c > 0.1 && snapped.c < 0.35 && snapped.l == 0.7 && snapped.h == 250f32, "{snapped:?}");
         assert!(!is_in_gamut(OklchColor { c: snapped.c + 0.01, ..snapped }));
         // A lightness where this chroma does not fit moves towards one where
         // it does
-        let snapped = snap_into_gamut(OklchColor { l: 0.98, c: 0.15, h: 140f32 }, Channel::L);
-        assert!(is_in_gamut(snapped) && snapped.l < 0.98 && (snapped.c - 0.15).abs() < 1e-6, "{snapped:?}");
-        // No hue fits this chroma at this lightness: the chroma is reduced
-        let snapped = snap_into_gamut(OklchColor { l: 0.5, c: 0.36, h: 100f32 }, Channel::H);
-        assert!(is_in_gamut(snapped) && snapped.c < 0.36, "{snapped:?}");
+        let snapped = snap_into_gamut(OklchColor { l: 0.98, c: 0.15, h: 140f32 }, Channel::L).unwrap();
+        assert!(is_in_gamut(snapped) && snapped.l < 0.98 && snapped.c == 0.15, "{snapped:?}");
+        // No hue fits this chroma at this lightness: nothing to snap to
+        assert_eq!(snap_into_gamut(OklchColor { l: 0.5, c: 0.36, h: 100f32 }, Channel::H), None);
         // Colors inside stay as they are
         let inside = OklchColor { l: 0.5, c: 0.05, h: 30f32 };
-        assert_eq!(snap_into_gamut(inside, Channel::L), inside);
+        assert_eq!(snap_into_gamut(inside, Channel::L), Some(inside));
     }
 }

@@ -17,7 +17,8 @@ const OWN_MARK: &str = "●";
 /// settings are to be removed
 pub fn show_list(ui: &mut egui::Ui, document: &Document, loaded: &Loaded, selected: &mut Option<String>) -> Option<String> {
     let mut removed = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    // Content wider than the panel scrolls rather than widening it
+    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
         ui.selectable_value(selected, None, RichText::new("Default").strong())
             .on_hover_text("settings of every range that does not set its own");
         ui.separator();

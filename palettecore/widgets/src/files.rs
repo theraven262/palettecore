@@ -178,7 +178,8 @@ impl<T> PreviewFiles<T> {
             egui::CollapsingHeader::new(format!("{} images", self.files.len()))
                 .id_salt("preview files")
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(120f32).show(ui, |ui| {
+                    // Long names scroll rather than widening the panel
+                    egui::ScrollArea::both().max_height(120f32).auto_shrink([false, true]).show(ui, |ui| {
                         for entry in &self.entries {
                             ui.horizontal(|ui| {
                                 if ui.small_button("✕").on_hover_text("remove").clicked() {
