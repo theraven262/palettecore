@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::Cli;
 use crate::chart::StopLine;
 use crate::document::{Document, Loaded};
+use crate::preview::Preview;
 use crate::edit::{ERROR_COLOR, paint_swatch};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -32,6 +33,11 @@ struct Paths {
     /// The palette and definitions of settings never saved
     palette: Option<PathBuf>,
     definitions: Option<PathBuf>,
+    /// Capture and texture files and folders
+    #[serde(default)]
+    captures: Vec<PathBuf>,
+    #[serde(default)]
+    textures: Vec<PathBuf>,
 }
 
 /// What waits for unsaved edits to be saved or discarded
@@ -94,6 +100,10 @@ pub struct App {
     charted: Option<String>,
     /// The column (palette index) and row under the pointer last frame
     hovered: Option<(usize, usize)>,
+    preview: Preview,
+    show_preview: bool,
+    /// The palette index and row under the pointer in the preview
+    preview_hovered: Option<(usize, usize)>,
     exported: Option<Result<String, String>>,
     /// The file changed on disk while there were unsaved edits
     changed_on_disk: bool,
@@ -124,6 +134,9 @@ impl App {
             selected: None,
             charted: None,
             hovered: None,
+            preview: Preview::new(),
+            show_preview: !remembered.captures.is_empty() || !remembered.textures.is_empty(),
+            preview_hovered: None,
             exported: None,
             changed_on_disk: false,
             pending: None,
@@ -132,6 +145,7 @@ impl App {
             last_poll: Instant::now(),
         };
         let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+        let (captures, textures) = (remembered.captures.clone(), remembered.textures.clone());
         match cli.settings.or(remembered.settings) {
             Some(path) => app.open_file(absolute(path)),
             None => {
@@ -141,6 +155,7 @@ impl App {
                 app.load_palette();
             }
         }
+        app.preview.add(captures, textures, app.loaded.as_ref());
         app
     }
 
@@ -153,6 +168,8 @@ impl App {
             settings: self.file.path.clone(),
             palette: self.document.palette.clone(),
             definitions: self.document.definitions.clone(),
+            captures: self.preview.captures.get_paths(),
+            textures: self.preview.textures.get_paths(),
         }
     }
 
@@ -175,6 +192,9 @@ impl App {
             (_, None) => Some("Choose the palette's range definitions.".to_string()),
         };
         self.view.request_fit();
+        // Textures are matched against the palette and captures checked
+        // against its size
+        self.preview.reload(self.loaded.as_ref());
         self.update();
     }
 
@@ -309,6 +329,8 @@ impl App {
         self.last_poll = Instant::now();
         if self.palette.has_changed() || self.definitions.has_changed() {
             self.load_palette();
+        } else {
+            self.preview.poll(self.loaded.as_ref());
         }
         if self.file.has_changed() {
             match self.is_dirty() {
@@ -430,6 +452,9 @@ impl App {
             {
                 self.apply_history(true);
             }
+            ui.separator();
+            ui.checkbox(&mut self.show_preview, "Preview")
+                .on_hover_text("captures of a scene and textures with the colormap");
         });
     }
 
@@ -557,10 +582,11 @@ impl App {
             Some(name) => ui.strong(format!("How {name} fades")),
             None => ui.strong("Select a range to chart how it fades"),
         };
-        self.show_hovered_cell(ui, hovered.or(hovered_before));
+        let shown = hovered.or(self.preview_hovered).or(hovered_before);
+        self.show_hovered_cell(ui, shown);
         ui.separator();
         if let Some(range) = charted {
-            let highlighted = hovered.or(hovered_before).map(|(column, _)| column);
+            let highlighted = shown.map(|(column, _)| column);
             let response = crate::chart::show_chart(ui, loaded, &self.cells, range, &stops, highlighted);
             hovered = hovered.or(response.hovered);
             moved = response.moved;
@@ -706,6 +732,24 @@ impl eframe::App for App {
                         crate::edit::show_entry(ui, &mut self.document, self.selected.as_deref(), loaded);
                     });
                 });
+        }
+        self.preview_hovered = None;
+        if self.show_preview
+            && let Some(loaded) = &self.loaded
+        {
+            let width = ui.available_width() * 0.4;
+            let mut hovered = None;
+            egui::Panel::right("preview")
+                .resizable(true)
+                .default_size(width)
+                .show(ui, |ui| {
+                    let cells = match self.fades.is_ok() {
+                        true => self.cells.as_slice(),
+                        false => &[],
+                    };
+                    hovered = crate::preview::show_preview(ui, &mut self.preview, loaded, cells, self.generation).hovered;
+                });
+            self.preview_hovered = hovered;
         }
         egui::CentralPanel::default().show(ui, |ui| self.show_centre(ui));
         let held = ui.input(|input| input.pointer.any_down());

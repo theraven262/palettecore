@@ -8,6 +8,7 @@ use eframe::egui::Color32;
 use indexmap::IndexMap;
 use pal_fade::settings::{FadeSettings, RangeFade};
 use palettecore::LoadedImage;
+use palettecore::color::ConvertibleColor;
 use palettecore::color_palette::{Palette, PaletteIndex, RangeId};
 use palettecore_widgets::{Swatch, get_relative};
 
@@ -93,6 +94,8 @@ fn normalise(path: &Path) -> PathBuf {
 /// A palette with its ranges, as the views need it
 pub struct Loaded {
     pub palette: Palette,
+    /// The palette's colors as loaded, to match texture colors to
+    pub source: Vec<ConvertibleColor>,
     pub colors: Vec<Color32>,
     pub lightness: Vec<f32>,
     /// Range names in the order of the definitions
@@ -119,10 +122,12 @@ impl Loaded {
             .map(|pixel| positions[&pixel.get_range()])
             .collect();
         let indices = (0..palette.len()).map(PaletteIndex::from);
+        let source: Vec<ConvertibleColor> = indices.clone().map(|index| palette.get_color(index)).collect();
         let colors = indices.clone().map(|index| Swatch::create_rounded(&palette.get_color(index)).color).collect();
         let lightness = indices.map(|index| palette.get_lightness(index)).collect();
         Ok(Loaded {
             palette,
+            source,
             colors,
             lightness,
             names,
