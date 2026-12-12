@@ -3,4 +3,5 @@
 
 pub mod capture;
 pub mod colormap;
+pub mod output;
 pub mod settings;

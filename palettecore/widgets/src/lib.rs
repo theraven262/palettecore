@@ -16,7 +16,7 @@ pub use files::{IMAGE_EXTENSIONS, LoadedFile, PreviewFiles};
 pub use grid::{COLUMNS, PaletteGrid, show_palette_grid};
 pub use history::History;
 pub use oklch::{edit_oklch, edit_oklch_rgb8, get_oklch_color32};
-pub use paths::get_relative;
+pub use paths::{choose_save_path, get_relative};
 pub use image_view::{ImageGroup, ImageHover, ImageLayer, ImageView, ImageViewResponse};
 pub use rows::show_fixed_rows;
 pub use swatch::{Numbers, Swatch, paint_numbers};

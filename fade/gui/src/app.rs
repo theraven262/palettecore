@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use pal_fade::colormap::{Cell, FADE_ROWS, INVULN_ROW, ROWS, create_cells, create_colormap};
+use pal_fade::output::{COLORMAP_LUMP, FOGMAP_LUMP, SavedMap, save_maps};
 use pal_fade::settings::{FadeSettings, FogSetting, ResolvedFade, ResolvedTarget};
 use palettecore::color_palette::{PaletteIndex, RangeId};
-use palettecore_widgets::{History, ImageGroup, ImageLayer, ImageView, Watched, show_fixed_rows};
+use palettecore_widgets::{History, ImageGroup, ImageLayer, ImageView, Watched, choose_save_path, show_fixed_rows};
 use serde::{Deserialize, Serialize};
 
 use crate::Cli;
@@ -61,19 +62,9 @@ fn get_file_name(path: Option<&Path>) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
-/// Asks for a path to save to, starting beside `current`
-fn choose_path(current: Option<&Path>, name: &str, extensions: &[&str]) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().add_filter(name, extensions);
-    if let Some(path) = current {
-        if let Some(file_name) = path.file_name() {
-            dialog = dialog.set_file_name(file_name.to_string_lossy());
-        }
-        if let Some(directory) = path.parent() {
-            dialog = dialog.set_directory(directory);
-        }
-    }
-    dialog.save_file()
-}
+/// The colormap and fog map formats: an image, the bare lump, or a WAD
+/// holding the lump
+const MAP_FORMATS: &[(&str, &str)] = &[("PNG image", "png"), ("lump", "lmp"), ("WAD", "wad")];
 
 pub struct App {
     /// The `.fade` file
@@ -257,7 +248,7 @@ impl App {
     fn save_file(&mut self, choose: bool) -> bool {
         let path = match (&self.file.path, choose) {
             (Some(path), false) => path.clone(),
-            (current, _) => match choose_path(current.as_deref(), "fade settings", &["fade"]) {
+            (current, _) => match choose_save_path(current.as_deref(), &[("fade settings", "fade")]) {
                 Some(path) => path,
                 None => return false,
             },
@@ -280,16 +271,17 @@ impl App {
 
     /// Asks where the fog map goes
     fn choose_fog_output(&mut self) {
-        if let Some(path) = choose_path(self.document.fog_output.as_deref(), "image", &["png"]) {
+        if let Some(path) = choose_save_path(self.document.fog_output.as_deref(), MAP_FORMATS) {
             self.document.fog_output = Some(path);
         }
     }
 
-    /// Writes the colormap, and the fog map when it has a file, as PNGs
+    /// Writes the colormap, and the fog map when it has a file, each as
+    /// its extension says (see `save_maps`)
     fn export(&mut self, choose: bool) {
         let path = match (&self.document.output, choose) {
             (Some(path), false) => path.clone(),
-            (current, _) => match choose_path(current.as_deref(), "image", &["png"]) {
+            (current, _) => match choose_save_path(current.as_deref(), MAP_FORMATS) {
                 Some(path) => path,
                 None => return,
             },
@@ -299,8 +291,10 @@ impl App {
             return;
         };
         let absolute = |path: &Path| std::path::absolute(path).ok();
-        let mut written = vec![];
-        for (path, fog) in [(Some(path), false), (self.document.fog_output.clone(), true)] {
+        let mut maps = vec![];
+        for (path, fog, lump) in
+            [(Some(path), false, COLORMAP_LUMP), (self.document.fog_output.clone(), true, FOGMAP_LUMP)]
+        {
             let Some(path) = path else {
                 continue;
             };
@@ -308,15 +302,20 @@ impl App {
                 self.exported = Some(Err(format!("{} would replace the palette; choose another file", path.display())));
                 return;
             }
-            let saved = create_colormap(&loaded.palette, fades, fog)
-                .and_then(|colormap| loaded.palette.save_image(&colormap, &path));
-            if let Err(error) = saved {
-                self.exported = Some(Err(error.to_string()));
-                return;
+            match create_colormap(&loaded.palette, fades, fog) {
+                Ok(image) => maps.push(SavedMap { image, path, lump }),
+                Err(error) => {
+                    self.exported = Some(Err(error.to_string()));
+                    return;
+                }
             }
-            written.push(path.display().to_string());
         }
-        self.exported = Some(Ok(format!("exported to {}", written.join(" and "))));
+        let mut written: Vec<String> = maps.iter().map(|map| map.path.display().to_string()).collect();
+        written.dedup();
+        self.exported = Some(match save_maps(&loaded.palette, &maps) {
+            Ok(()) => Ok(format!("exported to {}", written.join(" and "))),
+            Err(error) => Err(error),
+        });
     }
 
     fn apply_history(&mut self, redo: bool) {

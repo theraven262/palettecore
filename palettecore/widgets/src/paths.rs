@@ -15,6 +15,30 @@ pub fn get_relative(path: &Path, directory: &Path) -> String {
     parts.join("/")
 }
 
+/// Asks where to save, starting beside `current`. Every format is a filter
+/// of its own, `(name, extension)`, the one of `current`'s extension first:
+/// some file dialogs (KDE's) give a typed name the first extension of the
+/// filter chosen, so one filter of several extensions would turn every
+/// name into the first.
+pub fn choose_save_path(current: Option<&Path>, formats: &[(&str, &str)]) -> Option<PathBuf> {
+    let current_extension = current.and_then(Path::extension).map(|extension| extension.to_string_lossy().to_lowercase());
+    let mut ordered: Vec<&(&str, &str)> = formats.iter().collect();
+    ordered.sort_by_key(|(_, extension)| Some(extension.to_lowercase()) != current_extension);
+    let mut dialog = rfd::FileDialog::new();
+    for (name, extension) in ordered {
+        dialog = dialog.add_filter(*name, &[*extension]);
+    }
+    if let Some(path) = current {
+        if let Some(file_name) = path.file_name() {
+            dialog = dialog.set_file_name(file_name.to_string_lossy());
+        }
+        if let Some(directory) = path.parent() {
+            dialog = dialog.set_directory(directory);
+        }
+    }
+    dialog.save_file()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

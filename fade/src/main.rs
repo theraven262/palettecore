@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use pal_fade::colormap;
+use pal_fade::output::{COLORMAP_LUMP, FOGMAP_LUMP, SavedMap, save_maps};
 use pal_fade::settings::FadeSettings;
 use palettecore::{LoadedImage, color_palette::Palette};
 
@@ -87,18 +88,22 @@ fn run(args: Args) -> Result<(), Vec<String>> {
     let fog_output = args
         .fog_output
         .or_else(|| settings.fog_output.as_ref().map(|path| directory.join(path)));
-    let colormap = colormap::create_colormap(&palette, &fades, false).map_err(failed)?;
-    palette.save_image(&colormap, &output).map_err(failed)?;
+    let mut maps = vec![SavedMap {
+        image: colormap::create_colormap(&palette, &fades, false).map_err(failed)?,
+        path: output,
+        lump: COLORMAP_LUMP,
+    }];
     match fog_output {
-        Some(fog_output) => {
-            let fog_map = colormap::create_colormap(&palette, &fades, true).map_err(failed)?;
-            palette.save_image(&fog_map, &fog_output).map_err(failed)
-        }
+        Some(fog_output) => maps.push(SavedMap {
+            image: colormap::create_colormap(&palette, &fades, true).map_err(failed)?,
+            path: fog_output,
+            lump: FOGMAP_LUMP,
+        }),
         None => {
             if fades.values().any(|fade| fade.fog.is_some()) {
                 eprintln!("pal-fade: the settings have fog but no fog output, so no fog map is written");
             }
-            Ok(())
         }
     }
+    save_maps(&palette, &maps).map_err(|error| vec![error])
 }
