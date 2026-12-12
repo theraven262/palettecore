@@ -16,7 +16,8 @@ use pal_flow::args::{make_absolute, parse_pair};
 #[derive(Parser, Debug)]
 #[command(version, about = "Editor for flow pipelines")]
 struct Cli {
-    /// A pipeline to open; without one the window starts empty
+    /// A pipeline to open; without one the pipeline open last is opened
+    /// again, if it still exists
     pipeline: Option<PathBuf>,
     /// Sets a parameter: name=value (repeatable); editable in the window
     #[arg(long = "set", value_parser = parse_pair)]
@@ -30,12 +31,15 @@ fn main() -> eframe::Result {
         .into_iter()
         .map(|(name, value)| (name, make_absolute(&value)))
         .collect();
-    let app = app::App::new(cli.pipeline, params);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("flow")
             .with_inner_size([1280f32, 800f32]),
         ..Default::default()
     };
-    eframe::run_native("pal-flow-gui", options, Box::new(|_| Ok(Box::new(app))))
+    eframe::run_native(
+        "pal-flow-gui",
+        options,
+        Box::new(|context| Ok(Box::new(app::App::new(context.storage, cli.pipeline, params)))),
+    )
 }

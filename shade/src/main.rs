@@ -19,7 +19,9 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(version, about = "Palette editor")]
 struct Cli {
-    /// Palette image: its pixels, row by row, are the colors by index
+    /// Palette image: its pixels, row by row, are the colors by index.
+    /// Without a palette, ranges or steps the files open last are opened
+    /// again; without previews, the previews shown last
     #[arg(long)]
     palette: Option<PathBuf>,
     /// Range definitions of the palette
@@ -36,12 +38,15 @@ struct Cli {
 
 fn main() -> eframe::Result {
     let cli = Cli::parse();
-    let app = app::App::new(cli.palette, cli.ranges, cli.steps, cli.preview);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("shade")
             .with_inner_size([1400f32, 860f32]),
         ..Default::default()
     };
-    eframe::run_native("pal-shade", options, Box::new(|_| Ok(Box::new(app))))
+    eframe::run_native(
+        "pal-shade",
+        options,
+        Box::new(|context| Ok(Box::new(app::App::new(context.storage, cli.palette, cli.ranges, cli.steps, cli.preview)))),
+    )
 }

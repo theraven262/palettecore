@@ -9,6 +9,9 @@ use pal_flow::pipeline::Pipeline;
 
 use crate::document::Document;
 
+/// Where the pipeline open last is remembered between runs
+const PIPELINE_KEY: &str = "pipeline";
+
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
@@ -28,10 +31,21 @@ pub struct App {
 }
 
 impl App {
-    /// Opens `pipeline` right away when given, with parameter values
-    pub fn new(pipeline: Option<PathBuf>, params: HashMap<String, String>) -> Self {
+    /// Opens `pipeline` with parameter values when given, otherwise the
+    /// pipeline open last, if its file still exists
+    pub fn new(
+        storage: Option<&dyn eframe::Storage>,
+        pipeline: Option<PathBuf>,
+        params: HashMap<String, String>,
+    ) -> Self {
+        let remembered = || {
+            storage
+                .and_then(|storage| eframe::get_value::<Option<PathBuf>>(storage, PIPELINE_KEY))
+                .flatten()
+                .filter(|path| path.is_file())
+        };
         App {
-            document: pipeline.map(|path| Document::new(path, params)),
+            document: pipeline.or_else(remembered).map(|path| Document::new(path, params)),
             pending: None,
             problem: None,
             title_reset: false,
@@ -141,6 +155,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let pipeline = self.document.as_ref().map(|document| document.get_pipeline_path().to_path_buf());
+        eframe::set_value(storage, PIPELINE_KEY, &pipeline);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input_mut(|input| input.consume_shortcut(&OPEN)) {
             self.choose_open();

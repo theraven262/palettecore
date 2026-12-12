@@ -10,6 +10,7 @@ use palettecore::palette_edit::{Effects, Operation, PaletteEdit, PaletteFormat, 
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
 
 use palettecore_widgets::{History, Watched, choose_save_path, get_modified, get_relative, show_fixed_rows};
+use serde::{Deserialize, Serialize};
 
 use crate::player::Player;
 use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
@@ -90,6 +91,20 @@ struct Snapshot {
     effects: Option<Effects>,
 }
 
+/// Where the files open last are remembered between runs
+const PATHS_KEY: &str = "paths";
+
+/// The files open last
+#[derive(Serialize, Deserialize, Default)]
+struct Paths {
+    palette: Option<PathBuf>,
+    ranges: Option<PathBuf>,
+    /// The color steps, which name their own palette and ranges
+    steps: Option<PathBuf>,
+    /// Preview files and folders
+    previews: Vec<PathBuf>,
+}
+
 pub struct App {
     palette: Watched,
     ranges: Watched,
@@ -130,12 +145,26 @@ pub struct App {
 }
 
 impl App {
+    /// Opens the files given; without a palette, ranges or steps, the
+    /// files open last that still exist, and without previews, the
+    /// previews shown last
     pub fn new(
+        storage: Option<&dyn eframe::Storage>,
         palette: Option<PathBuf>,
         ranges: Option<PathBuf>,
         edit: Option<PathBuf>,
         previews: Vec<PathBuf>,
     ) -> Self {
+        let remembered: Paths = storage.and_then(|storage| eframe::get_value(storage, PATHS_KEY)).unwrap_or_default();
+        let existing = |path: Option<PathBuf>| path.filter(|path| path.exists());
+        let (palette, ranges, edit) = match palette.is_some() || ranges.is_some() || edit.is_some() {
+            true => (palette, ranges, edit),
+            false => (existing(remembered.palette), existing(remembered.ranges), existing(remembered.steps)),
+        };
+        let previews = match previews.is_empty() {
+            true => remembered.previews.into_iter().filter(|path| path.exists()).collect(),
+            false => previews,
+        };
         let mut app = App {
             palette: Watched::default(),
             ranges: Watched::default(),
@@ -957,6 +986,16 @@ fn get_problems(checked: Result<RangeSet, PaletteConstructionError>) -> Vec<Stri
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let paths = Paths {
+            palette: self.palette.path.clone(),
+            ranges: self.ranges.path.clone(),
+            steps: self.edit.path.clone(),
+            previews: self.preview.files.get_paths(),
+        };
+        eframe::set_value(storage, PATHS_KEY, &paths);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         if ctx.input(|input| input.viewport().close_requested())

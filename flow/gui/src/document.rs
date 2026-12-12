@@ -163,6 +163,10 @@ pub struct Document {
 }
 
 impl Document {
+    pub fn get_pipeline_path(&self) -> &Path {
+        &self.pipeline_path
+    }
+
     pub fn new(pipeline_path: PathBuf, params: HashMap<String, String>) -> Self {
         let pipeline_path = std::path::absolute(&pipeline_path).unwrap_or(pipeline_path);
         let base_dir = pipeline_path.parent().map(Path::to_path_buf).unwrap_or_default();
