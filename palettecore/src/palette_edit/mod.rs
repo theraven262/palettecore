@@ -140,6 +140,8 @@ pub struct PaletteEdit {
     pub palette: String,
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub ranges: Option<String>,
+    /// Where the result is exported, relative to this file: the palette
+    /// image, or the whole PLAYPAL when it ends in `.lmp` or `.wad`
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
     pub output: Option<String>,
     pub steps: Vec<Step>,
@@ -480,7 +482,6 @@ mod tests {
     #[test]
     fn effects_read_back_unchanged() {
         let mut effects = Effects::new(PlaypalLayout::Hexen);
-        effects.output = Some("playpal.wad".to_string());
         let settings = effects.settings.entry(Effect::Poison).or_default();
         settings.default = Some(vec![EffectOperation {
             first: End::Mix { color: [1, 2, 3], amount: 0.25 },
@@ -497,7 +498,7 @@ mod tests {
         let edit = PaletteEdit {
             palette: "hexen.png".to_string(),
             ranges: Some("hexen.ranges".to_string()),
-            output: None,
+            output: Some("playpal.wad".to_string()),
             steps: vec![],
             effects: Some(effects),
         };

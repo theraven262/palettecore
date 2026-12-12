@@ -204,9 +204,12 @@ impl Model {
     }
 
     /// Every palette of the PLAYPAL, the result first
-    pub fn get_playpal(&self) -> Option<Vec<Vec<[u8; 3]>>> {
-        let effects = self.effects.as_ref()?;
-        Some(create_playpal(&Model::get_rgb8(&self.get_result()), &self.definitions, effects))
+    pub fn get_playpal(&self) -> Vec<Vec<[u8; 3]>> {
+        let colors = Model::get_rgb8(&self.get_result());
+        match &self.effects {
+            Some(effects) => create_playpal(&colors, &self.definitions, effects),
+            None => vec![colors],
+        }
     }
 
     /// Updates the owners of each index

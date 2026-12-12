@@ -564,10 +564,6 @@ impl EffectSettings {
 #[serde(deny_unknown_fields)]
 pub struct Effects {
     pub layout: PlaypalLayout,
-    /// Where the PLAYPAL is written, relative to the edit file: a WAD when
-    /// it ends in `.wad`, otherwise the bare lump
-    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "write_inner")]
-    pub output: Option<String>,
     /// Spread each effect over the palettes the games show, leaving out
     /// those they never pick, which repeat the first shown one. Off, the
     /// built-in settings give the games' own palettes.
@@ -581,7 +577,6 @@ impl Effects {
     pub fn new(layout: PlaypalLayout) -> Self {
         Effects {
             layout,
-            output: None,
             skip_unused: false,
             settings: BTreeMap::new(),
         }

@@ -1,7 +1,6 @@
 //! The extra palettes of a PLAYPAL: the layout, which palette is shown, and
 //! each effect's settings for the whole palette or for single ranges
 
-use std::path::Path;
 
 use eframe::egui;
 use indexmap::IndexMap;
@@ -15,23 +14,16 @@ use crate::app::ERROR_COLOR;
 use crate::model::Model;
 use crate::player::{Player, show_player};
 
-/// What the panel asks the window to do
-pub enum EffectsAction {
-    /// Write the PLAYPAL; true asks for a file first
-    Export(bool),
-}
-
 pub fn show_effects(
     ui: &mut egui::Ui,
     model: &mut Model,
     player: &mut Player,
-    output: Option<&Path>,
-) -> Option<EffectsAction> {
+) {
     show_layout(ui, model);
     let Some(effects) = &model.effects else {
         model.played_palette = None;
         ui.weak("Choose a layout to make the extra palettes of a PLAYPAL, which the game shows for pain, pickups and powerups.");
-        return None;
+        return;
     };
     let layout = effects.layout;
     let count = layout.get_palette_count();
@@ -46,7 +38,7 @@ pub fn show_effects(
              which they never pick; it repeats the first shown one. Off, the game's settings give the game's palettes",
         );
     }
-    let action = show_export(ui, output);
+    ui.weak("Export to a .lmp or .wad file to write the PLAYPAL with every palette.");
     ui.separator();
     show_player(ui, player, layout);
     model.played_palette = player.get_palette();
@@ -59,7 +51,6 @@ pub fn show_effects(
             ui.colored_label(ERROR_COLOR, problem);
         }
     });
-    action
 }
 
 fn show_layout(ui: &mut egui::Ui, model: &mut Model) {
@@ -115,28 +106,6 @@ fn show_palette_choice(ui: &mut egui::Ui, model: &mut Model, layout: PlaypalLayo
         }
         ui.label(describe_palette(layout, model.shown_palette));
     });
-}
-
-fn show_export(ui: &mut egui::Ui, output: Option<&Path>) -> Option<EffectsAction> {
-    let mut action = None;
-    ui.horizontal(|ui| {
-        let name = output.and_then(Path::file_name).map(|name| name.to_string_lossy().to_string());
-        let label = match &name {
-            Some(name) => format!("Export {name}"),
-            None => "Export PLAYPAL…".to_string(),
-        };
-        if ui
-            .button(label)
-            .on_hover_text("write every palette as a PLAYPAL: in a WAD when the file ends in .wad, otherwise the bare lump")
-            .clicked()
-        {
-            action = Some(EffectsAction::Export(false));
-        }
-        if name.is_some() && ui.button("Export as…").clicked() {
-            action = Some(EffectsAction::Export(true));
-        }
-    });
-    action
 }
 
 fn show_list(ui: &mut egui::Ui, model: &mut Model, layout: PlaypalLayout) {

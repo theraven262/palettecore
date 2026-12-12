@@ -9,9 +9,8 @@ use palettecore::color_palette::{PaletteConstructionError, PaletteError, RangeDe
 use palettecore::palette_edit::{Effects, Operation, PaletteEdit, PaletteFormat, Setting, Step, save_colors, save_playpal};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers};
 
-use palettecore_widgets::{History, Watched, get_modified, get_relative, show_fixed_rows};
+use palettecore_widgets::{History, Watched, choose_save_path, get_modified, get_relative, show_fixed_rows};
 
-use crate::effects::EffectsAction;
 use crate::player::Player;
 use crate::model::{Interaction, Mode, Model, Pick, Tool, View};
 use crate::preview::{Preview, read_image};
@@ -98,8 +97,6 @@ pub struct App {
     edit: Watched,
     /// Where the edited colors are exported
     output: Option<PathBuf>,
-    /// Where the PLAYPAL is exported
-    playpal_output: Option<PathBuf>,
     player: Player,
     /// The texture or screenshot previewed
     preview: Preview,
@@ -144,7 +141,6 @@ impl App {
             ranges: Watched::default(),
             edit: Watched::default(),
             output: None,
-            playpal_output: None,
             player: Player::new(),
             preview: Preview::new(),
             show_preview: !previews.is_empty(),
@@ -271,26 +267,12 @@ impl App {
         self.file_problems.clear();
     }
 
-    /// Asks for a path to save to, starting beside `current`
-    fn choose_path(current: Option<&Path>, name: &str, extensions: &[&str]) -> Option<PathBuf> {
-        let mut dialog = rfd::FileDialog::new().add_filter(name, extensions);
-        if let Some(path) = current {
-            if let Some(file_name) = path.file_name() {
-                dialog = dialog.set_file_name(file_name.to_string_lossy());
-            }
-            if let Some(directory) = path.parent() {
-                dialog = dialog.set_directory(directory);
-            }
-        }
-        dialog.save_file()
-    }
-
     /// Saves the ranges, asking for a file when there is none; false when
     /// nothing was saved
     fn save_ranges(&mut self, choose: bool) -> bool {
         let path = match (&self.ranges.path, choose) {
             (Some(path), false) => path.clone(),
-            (current, _) => match App::choose_path(current.as_deref(), "ranges", &["ranges"]) {
+            (current, _) => match choose_save_path(current.as_deref(), &[("ranges", "ranges")]) {
                 Some(path) => path,
                 None => return false,
             },
@@ -329,13 +311,7 @@ impl App {
             self.load_ranges();
         }
         self.output = edit.output.as_ref().map(|output| directory.join(output));
-        let mut effects = edit.effects;
-        // The window keeps the path, absolute; the effects only settings
-        self.playpal_output = effects
-            .as_mut()
-            .and_then(|effects| effects.output.take())
-            .map(|output| directory.join(output));
-        self.model.effects = effects;
+        self.model.effects = edit.effects;
         self.saved_effects = self.model.effects.clone();
         self.model.steps = edit.steps;
         self.model.selected_step = (!self.model.steps.is_empty()).then_some(0);
@@ -354,7 +330,6 @@ impl App {
     fn create_edit(&mut self) {
         self.edit = Watched::default();
         self.output = None;
-        self.playpal_output = None;
         self.model.steps.clear();
         self.saved_steps.clear();
         self.model.effects = None;
@@ -374,7 +349,7 @@ impl App {
         };
         let path = match (&self.edit.path, choose) {
             (Some(path), false) => path.clone(),
-            (current, _) => match App::choose_path(current.as_deref(), "palette edit", &["ron"]) {
+            (current, _) => match choose_save_path(current.as_deref(), &[("palette edit", "ron")]) {
                 Some(path) => path,
                 None => return false,
             },
@@ -385,10 +360,7 @@ impl App {
             ranges: self.ranges.path.as_deref().map(|ranges| get_relative(ranges, &directory)),
             output: self.output.as_deref().map(|output| get_relative(output, &directory)),
             steps: self.model.steps.clone(),
-            effects: self.model.effects.clone().map(|mut effects| {
-                effects.output = self.playpal_output.as_deref().map(|output| get_relative(output, &directory));
-                effects
-            }),
+            effects: self.model.effects.clone(),
         };
         match edit.save(&path) {
             Ok(()) => {
@@ -406,11 +378,14 @@ impl App {
         }
     }
 
-    /// Writes the colors with every step applied
+    /// Writes the result as the output's extension says: `.lmp` the
+    /// PLAYPAL, every palette of the effects (only the result without a
+    /// layout), `.wad` a WAD holding it, anything else the palette image
     fn export(&mut self, choose: bool) {
+        let formats = [("PNG image", "png"), ("PLAYPAL lump", "lmp"), ("WAD", "wad")];
         let path = match (&self.output, choose) {
             (Some(path), false) => path.clone(),
-            (current, _) => match App::choose_path(current.as_deref(), "image", &["png"]) {
+            (current, _) => match choose_save_path(current.as_deref(), &formats) {
                 Some(path) => path,
                 None => return,
             },
@@ -420,38 +395,22 @@ impl App {
             self.exported = Some(Err("the output would replace the source palette; choose another file".to_string()));
             return;
         }
-        let (width, height) = self.palette_size;
         self.output = Some(path.clone());
-        self.exported = Some(
-            save_colors(&self.model.get_result(), PaletteFormat::Png { width, height }, &path)
-                .map(|()| format!("exported to {}", path.display()))
-                .map_err(|error| error.to_string()),
-        );
-    }
-
-    /// Writes every palette of the PLAYPAL
-    fn export_playpal(&mut self, choose: bool) {
-        let path = match (&self.playpal_output, choose) {
-            (Some(path), false) => path.clone(),
-            (current, _) => match App::choose_path(current.as_deref(), "PLAYPAL", &["wad", "lmp"]) {
-                Some(path) => path,
-                None => return,
-            },
-        };
-        let absolute = |path: &Path| std::path::absolute(path).ok();
-        if self.palette.path.as_deref().is_some_and(|palette| absolute(palette) == absolute(&path)) {
-            self.exported = Some(Err("the output would replace the source palette; choose another file".to_string()));
-            return;
-        }
-        let Some(palettes) = self.model.get_playpal() else {
-            return;
-        };
-        self.playpal_output = Some(path.clone());
-        self.exported = Some(
-            save_playpal(&palettes, &path)
-                .map(|()| format!("exported {} palettes to {}", palettes.len(), path.display()))
-                .map_err(|error| error.to_string()),
-        );
+        let extension = path.extension().map(|extension| extension.to_string_lossy().to_lowercase());
+        self.exported = Some(match extension.as_deref() {
+            Some("lmp" | "wad") => {
+                let palettes = self.model.get_playpal();
+                save_playpal(&palettes, &path)
+                    .map(|()| format!("exported {} palettes to {}", palettes.len(), path.display()))
+                    .map_err(|error| error.to_string())
+            }
+            _ => {
+                let (width, height) = self.palette_size;
+                save_colors(&self.model.get_result(), PaletteFormat::Png { width, height }, &path)
+                    .map(|()| format!("exported to {}", path.display()))
+                    .map_err(|error| error.to_string())
+            }
+        });
     }
 
     /// Saves whatever is open with unsaved edits
@@ -664,7 +623,10 @@ impl App {
         };
         if ui
             .button(label)
-            .on_hover_text("write the colors with every step applied as a PNG")
+            .on_hover_text(
+                "write the result by the file's extension: .png the palette image, .lmp the PLAYPAL with \
+                 every palette of the effects, .wad a WAD holding that PLAYPAL",
+            )
             .clicked()
         {
             self.export(false);
@@ -1034,16 +996,10 @@ impl eframe::App for App {
                 .show(ui, |ui| crate::steps::show_steps(ui, &mut self.model));
         }
         if self.model.mode == Mode::Effects {
-            let output = self.playpal_output.clone();
-            let action = egui::Panel::right("effects")
+            egui::Panel::right("effects")
                 .resizable(true)
                 .default_size(380f32)
-                .show(ui, |ui| crate::effects::show_effects(ui, &mut self.model, &mut self.player, output.as_deref()))
-                .inner;
-            match action {
-                Some(EffectsAction::Export(choose)) => self.export_playpal(choose),
-                None => (),
-            }
+                .show(ui, |ui| crate::effects::show_effects(ui, &mut self.model, &mut self.player));
         }
         egui::CentralPanel::default().show(ui, |ui| {
             if self.show_preview {
