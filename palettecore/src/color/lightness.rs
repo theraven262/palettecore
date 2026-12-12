@@ -69,6 +69,49 @@ impl ConvertibleColor {
         self.inner = Oklaba::from_color_unclamped(srgb.clamp()).with_alpha(alpha);
     }
 
+    /// Sets perceived lightness keeping CAM16 chroma and hue. A target sRGB
+    /// cannot reach at that chroma and hue gives the reachable lightness
+    /// nearest to it, so brightening too far gives the lightest such color
+    /// and darkening too far the darkest.
+    pub fn set_perceived_lightness_keeping_chroma(&mut self, target: f32) {
+        let jch = self.generate_cam16();
+        let hue = jch.hue.into_degrees();
+        let parameters = ConvertibleColor::cam16_parameters();
+        // With chroma and hue fixed the H-K offset is fixed too, so the
+        // target is a CAM16 lightness
+        let wanted = (target - ConvertibleColor::hk_offset(hue, jch.chroma)).clamp(0.0, 100.0);
+        let solve = |lightness: f32| {
+            Srgba::from_color_unclamped(Cam16Jch::new(lightness, jch.chroma, hue).into_xyz(parameters))
+        };
+        // Rounding in the conversions can put a color on the gamut's edge a
+        // hair outside it
+        let fits = |srgb: Srgba| {
+            [srgb.red, srgb.green, srgb.blue].iter().all(|channel| (-1e-4f32..=1.0001f32).contains(channel))
+        };
+
+        let mut srgb = solve(wanted);
+        if !fits(srgb) {
+            // The color's own lightness fits, so the edge lies between it
+            // and the target
+            let mut reachable = jch.lightness;
+            let mut unreachable = wanted;
+            srgb = Srgba::from_color_unclamped(self.inner);
+            while (unreachable - reachable).abs() > 0.01f32 {
+                let middle = (reachable + unreachable) / 2f32;
+                let candidate = solve(middle);
+                if fits(candidate) {
+                    reachable = middle;
+                    srgb = candidate;
+                } else {
+                    unreachable = middle;
+                }
+            }
+        }
+
+        let alpha = self.inner.alpha;
+        self.inner = Oklaba::from_color_unclamped(srgb.clamp()).with_alpha(alpha);
+    }
+
     pub fn darken(&mut self, amount: f32) {
         self.set_perceived_lightness(self.get_perceived_lightness() * (1f32 - amount));
     }

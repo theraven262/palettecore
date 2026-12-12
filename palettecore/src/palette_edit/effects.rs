@@ -166,7 +166,9 @@ pub enum OperationKind {
     Mix,
     /// Turns the Oklch hue
     Hue,
-    /// Adds to perceived lightness
+    /// Turns the Oklch hue towards a target hue
+    HueMix,
+    /// Multiplies and adds to perceived lightness
     Lightness,
     /// Multiplies the Oklch chroma
     Chroma,
@@ -176,9 +178,10 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
-    pub const ALL: [OperationKind; 5] = [
+    pub const ALL: [OperationKind; 6] = [
         OperationKind::Mix,
         OperationKind::Hue,
+        OperationKind::HueMix,
         OperationKind::Lightness,
         OperationKind::Chroma,
         OperationKind::Multiply,
@@ -188,6 +191,7 @@ impl OperationKind {
         match self {
             OperationKind::Mix => "Mix",
             OperationKind::Hue => "Hue",
+            OperationKind::HueMix => "Hue mix",
             OperationKind::Lightness => "Lightness",
             OperationKind::Chroma => "Chroma",
             OperationKind::Multiply => "Multiply",
@@ -214,8 +218,19 @@ pub enum End {
     Mix { color: [u8; 3], amount: f32 },
     /// Turns the hue by `degrees`
     Hue { degrees: f32, amount: f32 },
-    /// Adds `add` to perceived lightness, on its scale of 0 to 100
-    Lightness { add: f32, amount: f32 },
+    /// Turns the Oklch hue towards `hue`, in degrees, the way the
+    /// operation's hue path says; lightness and chroma stay, so grays
+    /// stay gray
+    HueMix { hue: f32, amount: f32 },
+    /// Multiplies perceived lightness by `scale`, then adds `add`, on its
+    /// scale of 0 to 100. Where the result falls outside sRGB, chroma and
+    /// hue are kept and the lightness stops at the nearest that fits.
+    Lightness {
+        #[serde(default = "get_unit_scale")]
+        scale: f32,
+        add: f32,
+        amount: f32,
+    },
     /// Multiplies chroma by `scale`
     Chroma { scale: f32, amount: f32 },
     Multiply { color: [u8; 3], amount: f32 },
@@ -227,7 +242,8 @@ impl End {
         match kind {
             OperationKind::Mix => End::Mix { color: [255, 255, 255], amount: 0.5 },
             OperationKind::Hue => End::Hue { degrees: 30f32, amount: 1f32 },
-            OperationKind::Lightness => End::Lightness { add: 10f32, amount: 1f32 },
+            OperationKind::HueMix => End::HueMix { hue: 30f32, amount: 1f32 },
+            OperationKind::Lightness => End::Lightness { scale: 1f32, add: 10f32, amount: 1f32 },
             OperationKind::Chroma => End::Chroma { scale: 0.5, amount: 1f32 },
             OperationKind::Multiply => End::Multiply { color: [255, 160, 160], amount: 1f32 },
         }
@@ -238,6 +254,7 @@ impl End {
             End::Derived => None,
             End::Mix { .. } => Some(OperationKind::Mix),
             End::Hue { .. } => Some(OperationKind::Hue),
+            End::HueMix { .. } => Some(OperationKind::HueMix),
             End::Lightness { .. } => Some(OperationKind::Lightness),
             End::Chroma { .. } => Some(OperationKind::Chroma),
             End::Multiply { .. } => Some(OperationKind::Multiply),
@@ -249,6 +266,7 @@ impl End {
             End::Derived => None,
             End::Mix { amount, .. }
             | End::Hue { amount, .. }
+            | End::HueMix { amount, .. }
             | End::Lightness { amount, .. }
             | End::Chroma { amount, .. }
             | End::Multiply { amount, .. } => Some(amount),
@@ -261,6 +279,7 @@ impl End {
             End::Derived => (),
             End::Mix { amount, .. }
             | End::Hue { amount, .. }
+            | End::HueMix { amount, .. }
             | End::Lightness { amount, .. }
             | End::Chroma { amount, .. }
             | End::Multiply { amount, .. } => *amount = value,
@@ -279,6 +298,11 @@ impl End {
             (End::Mix { color, .. } | End::Multiply { color, .. }, End::Multiply { amount, .. }) => {
                 End::Multiply { color, amount }
             }
+            // A color gives its hue
+            (End::Mix { color, .. } | End::Multiply { color, .. }, End::HueMix { amount, .. }) => {
+                let lch: Oklcha = get_color(color).inner.into_color();
+                End::HueMix { hue: lch.hue.into_positive_degrees(), amount }
+            }
             (_, created) => created,
         };
         converted.set_amount(self.get_amount().unwrap_or(1f32))
@@ -296,7 +320,15 @@ impl End {
                 degrees: between(from, to),
                 amount,
             },
-            (End::Lightness { add: from, .. }, End::Lightness { add: to, .. }) => End::Lightness {
+            (End::HueMix { hue: from, .. }, End::HueMix { hue: to, .. }) => End::HueMix {
+                hue: (from + get_hue_change(from, to, interpolation.get_hue_path()) * along).rem_euclid(360f32),
+                amount,
+            },
+            (
+                End::Lightness { scale: from_scale, add: from, .. },
+                End::Lightness { scale: to_scale, add: to, .. },
+            ) => End::Lightness {
+                scale: between(from_scale, to_scale),
                 add: between(from, to),
                 amount,
             },
@@ -336,12 +368,17 @@ impl End {
                 mix(color, target, amount, interpolation, Rounding::TowardsZero)
             }
             End::Hue { degrees, .. } => change_lch(&|lch: &mut Oklcha| lch.hue += degrees * amount),
+            End::HueMix { hue, .. } => change_lch(&|lch: &mut Oklcha| {
+                let own = lch.hue.into_positive_degrees();
+                lch.hue = (own + get_hue_change(own, hue, interpolation.get_hue_path()) * amount).into();
+            }),
             End::Chroma { scale, .. } => {
                 change_lch(&|lch: &mut Oklcha| lch.chroma *= (1f32 + (scale - 1f32) * amount).max(0f32))
             }
-            End::Lightness { add, .. } => {
+            End::Lightness { scale, add, .. } => {
                 let mut changed = get_color(color);
-                changed.set_perceived_lightness(changed.get_perceived_lightness() + add * amount);
+                let scaled = changed.get_perceived_lightness() * (1f32 + (scale - 1f32) * amount).max(0f32);
+                changed.set_perceived_lightness_keeping_chroma(scaled + add * amount);
                 get_rgb8(changed)
             }
         }
@@ -395,6 +432,23 @@ pub enum Interpolation {
     /// Lightness and chroma move evenly while the hue turns the way asked,
     /// keeping colors saturated on the way
     Oklch { hue: HuePath },
+}
+
+impl Interpolation {
+    /// The way hues turn: the Oklch interpolation's, the shorter way
+    /// otherwise
+    pub fn get_hue_path(self) -> HuePath {
+        match self {
+            Interpolation::Oklch { hue } => hue,
+            Interpolation::Srgb | Interpolation::Oklab => HuePath::Shorter,
+        }
+    }
+}
+
+/// The lightness scale of files written before it existed, which leaves
+/// lightness as it is
+fn get_unit_scale() -> f32 {
+    1f32
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -577,6 +631,11 @@ impl Effects {
                             && scale < 0f32
                         {
                             problems.push(format!("{place}: {end} chroma scale {scale} is below 0"));
+                        }
+                        if let End::Lightness { scale, .. } = value
+                            && scale < 0f32
+                        {
+                            problems.push(format!("{place}: {end} lightness scale {scale} is below 0"));
                         }
                     }
                     if let EffectCurve::Gamma { exponent } = operation.curve
@@ -872,7 +931,7 @@ mod tests {
         assert!((turn - 60f32).abs() < 2f32, "{turn}");
         let gray = apply(operation(End::Chroma { scale: 0f32, amount: 1f32 }), orange);
         assert!(lch(gray).chroma < 0.01, "{gray:?}");
-        let lighter = apply(operation(End::Lightness { add: 10f32, amount: 1f32 }), orange);
+        let lighter = apply(operation(End::Lightness { scale: 1f32, add: 10f32, amount: 1f32 }), orange);
         let raised = get_color(lighter).get_perceived_lightness() - get_color(orange).get_perceived_lightness();
         assert!((raised - 10f32).abs() < 1f32, "{raised}");
         // A red filter keeps red and removes green and blue
@@ -881,6 +940,75 @@ mod tests {
         // Half the amount at the first of two palettes, derived
         let half = operation(End::Hue { degrees: 60f32, amount: 1f32 }).get_target(0, 2).unwrap();
         assert_eq!(half, End::Hue { degrees: 60f32, amount: 0.5 });
+    }
+
+    #[test]
+    fn lightness_scales_and_stops_at_the_lightest_color_of_its_chroma() {
+        let operation = |scale: f32| EffectOperation {
+            first: End::Lightness { scale, add: 0f32, amount: 1f32 },
+            last: End::Derived,
+            curve: EffectCurve::Linear,
+            interpolation: Interpolation::Srgb,
+        };
+        let apply = |scale: f32, color: [u8; 3]| {
+            let operation = operation(scale);
+            operation.apply(color, operation.get_target(0, 1).unwrap())
+        };
+        let lightness = |rgb: [u8; 3]| get_color(rgb).get_perceived_lightness();
+        // A dark gray doubles in lightness
+        let gray = [50, 50, 50];
+        let doubled = lightness(apply(2f32, gray)) / lightness(gray);
+        assert!((doubled - 2f32).abs() < 0.05, "{doubled}");
+        // A saturated red cannot double: it keeps chroma and hue and gets
+        // as light as it can, so a channel reaches the top
+        let red = [200, 20, 20];
+        let raised = apply(2f32, red);
+        let (before, after) = (get_color(red).generate_cam16(), get_color(raised).generate_cam16());
+        assert!((after.chroma - before.chroma).abs() < 1.5, "{before:?} {after:?}");
+        assert!((after.hue.into_degrees() - before.hue.into_degrees()).abs() < 1.5, "{before:?} {after:?}");
+        assert!(lightness(raised) > lightness(red) + 5f32, "{raised:?}");
+        assert!(raised.contains(&255), "{raised:?}");
+        // Asking for even more changes nothing further
+        assert_eq!(apply(4f32, red), raised);
+        // Files from before the scale keep lightness as it was
+        let older: End = ron::from_str("Lightness(add: 5.0, amount: 1.0)").unwrap();
+        assert_eq!(older, End::Lightness { scale: 1f32, add: 5f32, amount: 1f32 });
+    }
+
+    #[test]
+    fn hue_mixes_turn_towards_the_target_hue() {
+        let operation = |hue: f32, amount: f32, path: HuePath| EffectOperation {
+            first: End::HueMix { hue, amount },
+            last: End::Derived,
+            curve: EffectCurve::Linear,
+            interpolation: Interpolation::Oklch { hue: path },
+        };
+        let apply = |operation: EffectOperation, color: [u8; 3]| operation.apply(color, operation.get_target(0, 1).unwrap());
+        let lch = |rgb: [u8; 3]| Oklcha::from_color_unclamped(get_color(rgb).inner);
+        let orange = [200, 120, 40];
+        let start = lch(orange).hue.into_positive_degrees();
+        let target = (start + 100f32).rem_euclid(360f32);
+        // In full the hue arrives, keeping lightness
+        let arrived = lch(apply(operation(target, 1f32, HuePath::Shorter), orange));
+        let difference = get_hue_change(arrived.hue.into_positive_degrees(), target, HuePath::Shorter);
+        assert!(difference.abs() < 2f32, "{difference}");
+        assert!((arrived.l - lch(orange).l).abs() < 0.01, "{arrived:?}");
+        // Half way goes half the turn, the way asked
+        for (path, turn) in [(HuePath::Shorter, 50f32), (HuePath::Longer, -130f32)] {
+            let half = lch(apply(operation(target, 0.5, path), orange)).hue.into_positive_degrees();
+            let turned = get_hue_change(start, half, HuePath::Shorter);
+            assert!((turned - turn).abs() < 3f32, "{path:?} {turned}");
+        }
+        // Between first and last the target hue moves along the path too
+        let between = EffectOperation {
+            first: End::HueMix { hue: 350f32, amount: 1f32 },
+            last: End::HueMix { hue: 30f32, amount: 1f32 },
+            ..operation(0f32, 1f32, HuePath::Shorter)
+        };
+        assert_eq!(between.get_target(1, 3), Some(End::HueMix { hue: 10f32, amount: 1f32 }));
+        // A color gives its hue when an operation becomes a hue mix
+        let converted = End::Mix { color: orange, amount: 0.5 }.convert(OperationKind::HueMix);
+        assert!(matches!(converted, End::HueMix { hue, amount: 0.5 } if (hue - start).abs() < 0.01), "{converted:?}");
     }
 
     #[test]

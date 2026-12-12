@@ -8,7 +8,8 @@ use indexmap::IndexMap;
 use palettecore::palette_edit::{
     EffectCurve, EffectOperation, Effects, End, HuePath, Interpolation, OperationKind, PlaypalLayout,
 };
-use palettecore_widgets::edit_oklch_rgb8;
+use palettecore::color::OklchColor;
+use palettecore_widgets::{edit_oklch_rgb8, get_oklch_color32};
 
 use crate::app::ERROR_COLOR;
 use crate::model::Model;
@@ -352,7 +353,8 @@ fn describe_kind_of(kind: OperationKind) -> &'static str {
     match kind {
         OperationKind::Mix => "towards a target color, along the interpolation",
         OperationKind::Hue => "turns the Oklch hue",
-        OperationKind::Lightness => "adds to perceived lightness",
+        OperationKind::HueMix => "turns the Oklch hue towards a target hue, keeping lightness and chroma",
+        OperationKind::Lightness => "multiplies and adds to perceived lightness, keeping chroma and hue",
         OperationKind::Chroma => "multiplies the Oklch chroma",
         OperationKind::Multiply => "multiplies each channel by a filter color, as seen through tinted glass",
     }
@@ -390,6 +392,19 @@ fn edit_operation(ui: &mut egui::Ui, operation: &mut EffectOperation, count: usi
             ui.vertical(|ui| edit_interpolation(ui, &mut operation.interpolation));
             ui.end_row();
         }
+        if kind == Some(OperationKind::HueMix) {
+            ui.label("Hue path").on_hover_text("which way round the circle each hue turns towards the target");
+            let mut path = operation.interpolation.get_hue_path();
+            ui.horizontal(|ui| {
+                for choice in [HuePath::Shorter, HuePath::Longer, HuePath::Increasing, HuePath::Decreasing] {
+                    ui.selectable_value(&mut path, choice, get_hue_path_name(choice));
+                }
+            });
+            if path != operation.interpolation.get_hue_path() {
+                operation.interpolation = Interpolation::Oklch { hue: path };
+            }
+            ui.end_row();
+        }
     });
 }
 
@@ -405,7 +420,8 @@ fn describe_end(end: &End) -> String {
         End::Derived => "derived".to_string(),
         End::Mix { color, .. } => format!("{} by {amount:.3}", get_hex(*color)),
         End::Hue { degrees, .. } => format!("{degrees:+.1}° by {amount:.3}"),
-        End::Lightness { add, .. } => format!("{add:+.1} by {amount:.3}"),
+        End::HueMix { hue, .. } => format!("to {hue:.1}° by {amount:.3}"),
+        End::Lightness { scale, add, .. } => format!("×{scale:.2} {add:+.1} by {amount:.3}"),
         End::Chroma { scale, .. } => format!("×{scale:.2} by {amount:.3}"),
         End::Multiply { color, .. } => format!("{} by {amount:.3}", get_hex(*color)),
     }
@@ -432,6 +448,9 @@ fn describe_operation(position: usize, operation: &EffectOperation, count: usize
     }
     if operation.get_kind().is_some_and(OperationKind::is_blended) && operation.interpolation != Interpolation::Srgb {
         text += &format!(", {}", describe_interpolation(&operation.interpolation));
+    }
+    if operation.get_kind() == Some(OperationKind::HueMix) && operation.interpolation.get_hue_path() != HuePath::Shorter {
+        text += &format!(", the {}", get_hue_path_name(operation.interpolation.get_hue_path()));
     }
     text
 }
@@ -503,7 +522,24 @@ fn edit_end(
                 ui.add(egui::DragValue::new(degrees).range(-360f32..=360f32).speed(0.5).fixed_decimals(1).suffix("°"));
             });
         }
-        End::Lightness { add, .. } => {
+        End::HueMix { hue, .. } => {
+            ui.horizontal(|ui| {
+                ui.label("Hue");
+                let swatch = OklchColor { l: 0.7, c: 0.12, h: *hue };
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(18f32, 18f32), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 3f32, get_oklch_color32(swatch));
+                ui.add(egui::DragValue::new(hue).range(0f32..=360f32).speed(0.5).fixed_decimals(1).suffix("°"))
+                    .on_hover_text("the Oklch hue colors turn towards; the swatch shows it at a middle lightness");
+            });
+        }
+        End::Lightness { scale, add, .. } => {
+            ui.horizontal(|ui| {
+                ui.label("Scale");
+                ui.add(egui::DragValue::new(scale).range(0f32..=4f32).speed(0.01).fixed_decimals(2)).on_hover_text(
+                    "multiplies perceived lightness: 2 doubles it; colors that cannot get that light \
+                     keep their chroma and hue and become as light as they can",
+                );
+            });
             ui.horizontal(|ui| {
                 ui.label("Add");
                 ui.add(egui::DragValue::new(add).range(-100f32..=100f32).speed(0.2).fixed_decimals(1))
@@ -520,6 +556,7 @@ fn edit_end(
     }
     if let End::Mix { amount, .. }
     | End::Hue { amount, .. }
+    | End::HueMix { amount, .. }
     | End::Lightness { amount, .. }
     | End::Chroma { amount, .. }
     | End::Multiply { amount, .. } = end
