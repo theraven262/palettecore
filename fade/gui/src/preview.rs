@@ -102,6 +102,9 @@ pub struct Preview {
     pub tab: Tab,
     /// The colormap row textures are shown at
     pub row: usize,
+    /// Shows captures and textures as the games do while the player is
+    /// invulnerable: every pixel through the invulnerability row
+    pub invulnerable: bool,
     capture_view: ImageView,
     texture_view: ImageView,
     /// Generation and count of the files drawn last, by tab
@@ -122,6 +125,7 @@ impl Preview {
             textures: PreviewFiles::default(),
             tab: Tab::Captures,
             row: 0,
+            invulnerable: false,
             capture_view: ImageView::new("capture"),
             texture_view: ImageView::new("texture"),
             drawn: [(u64::MAX, 0); 2],
@@ -213,9 +217,17 @@ pub fn show_preview(
             .on_hover_text("a scene rebuilt from pairs of screenshots named …_index and …_light, taken with the capture WADs");
         ui.selectable_value(&mut preview.tab, Tab::Textures, "Textures")
             .on_hover_text("textures in the palette, shown at one light row");
+        ui.separator();
+        ui.checkbox(&mut preview.invulnerable, "Invulnerability").on_hover_text(
+            "show everything through the invulnerability row, as the games do while the player is invulnerable",
+        );
     });
     preview.follow_files();
     let len = loaded.colors.len();
+    // While invulnerable the games draw every pixel through one row,
+    // whatever its light
+    let invulnerable = preview.invulnerable;
+    let get_shown_row = move |row: usize| if invulnerable { INVULN_ROW } else { row };
     let get_color = |index: usize, row: usize| loaded.colors[cells[row * len + index].index.get_position()];
     match preview.tab {
         Tab::Captures => {
@@ -245,7 +257,7 @@ pub fn show_preview(
                         capture
                             .pixels
                             .iter()
-                            .map(|pixel| pixel.map_or(UNDECODABLE_COLOR, |(index, row)| get_color(index, row)))
+                            .map(|pixel| pixel.map_or(UNDECODABLE_COLOR, |(index, row)| get_color(index, get_shown_row(row))))
                             .collect()
                     }) as Box<dyn Fn() -> Vec<Color32> + '_>
                 })
@@ -264,7 +276,7 @@ pub fn show_preview(
                         layers: vec![ImageLayer {
                             width: capture.width,
                             height: capture.height,
-                            key: get_key(generation, preview.captures.get_generation(), position, 0),
+                            key: get_key(generation, preview.captures.get_generation(), position, get_shown_row(0)),
                             create_pixels: create_pixels.as_ref(),
                         }],
                     }
@@ -272,16 +284,18 @@ pub fn show_preview(
                 .collect();
             if let Some(hover) = preview.capture_view.show(ui, &groups).hovered {
                 let capture = captures[hover.group].1;
-                result.hovered = capture.pixels[hover.y * capture.width + hover.x];
+                result.hovered =
+                    capture.pixels[hover.y * capture.width + hover.x].map(|(index, row)| (index, get_shown_row(row)));
             }
         }
         Tab::Textures => {
             ui.push_id("textures", |ui| preview.textures.show_controls(ui, &read_texture));
             ui.horizontal_wrapped(|ui| {
                 ui.label("Light row");
-                ui.add(egui::Slider::new(&mut preview.row, 0..=ROWS - 1))
-                    .on_hover_text("the colormap row the textures are shown at");
-                ui.weak(describe_row(preview.row));
+                ui.add_enabled(!preview.invulnerable, egui::Slider::new(&mut preview.row, 0..=ROWS - 1))
+                    .on_hover_text("the colormap row the textures are shown at")
+                    .on_disabled_hover_text("Invulnerability shows the invulnerability row");
+                ui.weak(describe_row(get_shown_row(preview.row)));
             });
             ui.horizontal(|ui| preview.texture_view.show_zoom_controls(ui));
             ui.separator();
@@ -298,7 +312,7 @@ pub fn show_preview(
             if cells.is_empty() {
                 return result;
             }
-            let row = preview.row;
+            let row = get_shown_row(preview.row);
             let create_pixels: Vec<Box<dyn Fn() -> Vec<Color32> + '_>> = textures
                 .iter()
                 .map(|(_, texture)| {
