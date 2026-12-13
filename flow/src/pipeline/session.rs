@@ -19,7 +19,7 @@ use super::dither::create_dither_mask;
 use super::layer::Layer;
 use super::noise::get_noise;
 use super::template::{expand_template, get_template_keys};
-use super::text::{replace_text, slice_text, split_text};
+use super::text::{format_number, parse_number, replace_text, slice_text, split_text};
 
 pub enum Value {
     Image(IndexedImage),
@@ -859,6 +859,11 @@ fn evaluate_op(
         Op::Replace { input, from, to } => {
             Value::Text(replace_text(get_text(input), from.get_template(), to.get_template())?)
         }
+        Op::Format { input, digits } => match inputs[input.as_str()].as_ref() {
+            Value::Number(number) => Value::Text(format_number(*number, digits.get())?),
+            _ => unreachable!("kinds are checked before evaluation"),
+        },
+        Op::Parse { input } => Value::Number(parse_number(get_text(input))?),
     })
 }
 
@@ -1214,6 +1219,10 @@ mod tests {
                     "ext": PathPart(input: "path", part: Extension),
                     "broken": Fallback(kind: Image, input: "bad", otherwise: "empty"),
                     "bad": Remap(input: "src", map: [("Gray", "Nope")]),
+                    "parsed": Parse(input: "number"),
+                    "later": Math(op: Add, a: "parsed", b: 10),
+                    "padded": Format(input: "later", digits: 3),
+                    "not_a_number": Parse(input: "name"),
                 },
                 outputs: {},
             )"#,
@@ -1234,6 +1243,8 @@ mod tests {
         assert_eq!(session.get_text("piece"), Some("01"));
         assert_eq!(session.get_text("renamed"), Some("out01"));
         assert_eq!(session.get_text("ext"), Some("png"));
+        assert_eq!(session.get_text("padded"), Some("011"));
+        assert!(matches!(session.get_result("not_a_number"), Some(Err(NodeError::Failed(_)))));
         let get_indices = |session: &Session| match session.get_result("result") {
             Some(Ok(value)) => match value.as_ref() {
                 Value::Image(image) => image.get_indices().iter().map(|index| index.get_position()).collect::<Vec<_>>(),

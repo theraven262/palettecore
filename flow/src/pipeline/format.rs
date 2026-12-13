@@ -551,6 +551,18 @@ pub enum Op {
         from: Txt,
         to: Txt,
     },
+    /// A number as text, rounded to a whole number (halves away from zero)
+    /// and padded with zeros to at least `digits` digits; longer numbers
+    /// are never cut
+    Format {
+        input: String,
+        #[serde(default, skip_serializing_if = "is_default")]
+        digits: Num<usize>,
+    },
+    /// Text as a number, such as "07" as 7
+    Parse {
+        input: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -595,7 +607,7 @@ pub const OP_GROUPS: &[(&str, &[&str])] = &[
     ("Composition", &["Combine", "SetAlpha"]),
     ("Geometry", &["Scale", "Crop", "Tile", "Mirror", "Rotate"]),
     ("Numbers", &["Number", "Math", "Round", "Size"]),
-    ("Text", &["Text", "Join", "PathPart", "Slice", "Split", "Replace"]),
+    ("Text", &["Text", "Join", "PathPart", "Slice", "Split", "Replace", "Format", "Parse"]),
     ("Groups", &["Group", "Input"]),
 ];
 
@@ -768,6 +780,11 @@ impl Op {
                 from: Txt::default(),
                 to: Txt::default(),
             },
+            "Format" => Op::Format {
+                input: String::new(),
+                digits: Num::Value(2),
+            },
+            "Parse" => Op::Parse { input: String::new() },
             _ => return None,
         })
     }
@@ -891,8 +908,12 @@ impl Op {
             | Op::Math { .. }
             | Op::Text { .. }
             | Op::Join { .. } => vec![],
-            Op::Round { input, .. } => vec![slot("input", input, Number)],
-            Op::PathPart { input, .. } | Op::Slice { input, .. } | Op::Split { input, .. } | Op::Replace { input, .. } => {
+            Op::Round { input, .. } | Op::Format { input, .. } => vec![slot("input", input, Number)],
+            Op::PathPart { input, .. }
+            | Op::Slice { input, .. }
+            | Op::Split { input, .. }
+            | Op::Replace { input, .. }
+            | Op::Parse { input } => {
                 vec![slot("input", input, Kind::Text)]
             }
             Op::Fallback { kind, input, otherwise } => vec![slot("input", input, *kind), slot("otherwise", otherwise, *kind)],
@@ -995,6 +1016,8 @@ impl Op {
             (
                 Op::Round { input, .. }
                 | Op::Size { input, .. }
+                | Op::Format { input, .. }
+                | Op::Parse { input }
                 | Op::PathPart { input, .. }
                 | Op::Slice { input, .. }
                 | Op::Split { input, .. }
@@ -1173,6 +1196,7 @@ impl Op {
             Op::Fill { width, height, index } => vec![("width", width as &dyn NumberSlot), ("height", height), ("index", index)],
             Op::Slice { start, end, .. } => vec![("start", start as &dyn NumberSlot), ("end", end)],
             Op::Split { index, .. } => vec![("index", index as &dyn NumberSlot)],
+            Op::Format { digits, .. } => vec![("digits", digits as &dyn NumberSlot)],
             Op::Paint { width, height, .. } => vec![("width", width as &dyn NumberSlot), ("height", height)],
             Op::Gradient { width, height, from, to, .. } => {
                 vec![("width", width as &dyn NumberSlot), ("height", height), ("from", from), ("to", to)]
@@ -1246,6 +1270,7 @@ impl Op {
             }
             Op::Slice { start, end, .. } => vec![("start", start as &mut dyn NumberSlot), ("end", end)],
             Op::Split { index, .. } => vec![("index", index as &mut dyn NumberSlot)],
+            Op::Format { digits, .. } => vec![("digits", digits as &mut dyn NumberSlot)],
             Op::Paint { width, height, .. } => vec![("width", width as &mut dyn NumberSlot), ("height", height)],
             Op::Gradient { width, height, from, to, .. } => {
                 vec![("width", width as &mut dyn NumberSlot), ("height", height), ("from", from), ("to", to)]
@@ -1325,9 +1350,16 @@ impl Op {
         use Kind::{Image, Mask, Number};
         match self {
             Op::Load { .. } | Op::Fill { .. } | Op::Gradient { .. } | Op::Input { .. } | Op::Number { .. } | Op::Text { .. } | Op::Join { .. } => vec![],
-            Op::PathPart { input, .. } | Op::Slice { input, .. } | Op::Split { input, .. } | Op::Replace { input, .. } => {
+            Op::PathPart { input, .. }
+            | Op::Slice { input, .. }
+            | Op::Split { input, .. }
+            | Op::Replace { input, .. }
+            | Op::Parse { input } => {
                 vec![(input, Kind::Text)]
             }
+            Op::Format { input, digits } => std::iter::once((input.as_str(), Number))
+                .chain(digits.get_node().map(|node| (node, Number)))
+                .collect(),
             Op::Fallback { kind, input, otherwise } => vec![(input, *kind), (otherwise, *kind)],
             Op::Math { a, b, .. } => [a, b]
                 .into_iter()
@@ -1391,6 +1423,8 @@ impl Op {
             Op::Slice { .. } => "Slice",
             Op::Split { .. } => "Split",
             Op::Replace { .. } => "Replace",
+            Op::Format { .. } => "Format",
+            Op::Parse { .. } => "Parse",
             Op::Input { .. } => "Input",
             Op::Group { .. } => "Group",
             Op::Number { .. } => "Number",
@@ -1491,8 +1525,14 @@ impl Op {
     pub fn get_output_kind(&self) -> Kind {
         match self {
             Op::Input { kind } | Op::Fallback { kind, .. } => *kind,
-            Op::Number { .. } | Op::Math { .. } | Op::Round { .. } | Op::Size { .. } => Kind::Number,
-            Op::Text { .. } | Op::Join { .. } | Op::PathPart { .. } | Op::Slice { .. } | Op::Split { .. } | Op::Replace { .. } => {
+            Op::Number { .. } | Op::Math { .. } | Op::Round { .. } | Op::Size { .. } | Op::Parse { .. } => Kind::Number,
+            Op::Text { .. }
+            | Op::Join { .. }
+            | Op::PathPart { .. }
+            | Op::Slice { .. }
+            | Op::Split { .. }
+            | Op::Replace { .. }
+            | Op::Format { .. } => {
                 Kind::Text
             }
             Op::Group { shape, .. } => shape

@@ -216,6 +216,8 @@ operations.
 | `Slice` | `input, start` (optional, default 0), `end` (optional) | the characters from `start` up to `end` (to the end without one); negative positions count from the end, so `start: -2` gives the last two characters |
 | `Split` | `input, separator, index` (optional, default 0) | piece `index` of the text cut at every `separator`; negative indices count from the end. A piece that is not there is an error |
 | `Replace` | `input, from, to` | the text with every `from` replaced by `to` |
+| `Format` | `input` (a number), `digits` (optional, default 0) | the number as text, rounded to a whole number (halves away from zero) with zeros in front up to `digits` digits: 4 gives `"04"` with 2, `"004"` with 3; longer numbers are never cut. At most 64 digits |
+| `Parse` | `input` | the number written in the text, such as `"07"` as 7 (spaces around it are ignored); text that is not a number is an error |
 | **Groups** | | |
 | `Group` | `path, inputs` (optional), `settings` (optional) | the nodes of a group file used as one node; see [Groups](#groups) |
 | `Input` | `kind: Image\|Mask\|Number\|Text` | in group files only: an input of the group |
@@ -269,6 +271,15 @@ relative to the pipeline file like any other. As with numbers, a setting
 connected in the editor keeps its template, `path: (node: "mask_path",
 value: "x.png")`, which comes back when the node is disconnected. An output
 path is built the same way: `"result": (path: (node: "out_path"))`.
+
+`Parse` and `Format` convert between text and numbers, so a number in a
+name can take part in calculations, such as the number of the next frame:
+
+```ron
+"frame": Parse(input: "number"),                          // 1
+"next": Math(op: Add, a: "frame", b: 1),                   // 2
+"next_text": Format(input: "next", digits: 2),             // "02"
+```
 
 ## Groups
 

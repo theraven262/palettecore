@@ -338,12 +338,12 @@ mod tests {
                 .into_iter()
                 .filter(|slot| !texts.contains(&slot.field))
                 .filter_map(|slot| Some((slot.node?, slot.kind)))
-                .filter(|(_, kind)| *kind != Kind::Number || matches!(op, Op::Math { .. } | Op::Round { .. }))
+                .filter(|(_, kind)| *kind != Kind::Number || matches!(op, Op::Math { .. } | Op::Round { .. } | Op::Format { .. }))
                 .collect();
             let expected: Vec<(&str, Kind)> = op
                 .get_inputs_by_field_for_test()
                 .into_iter()
-                .filter(|(_, kind)| *kind != Kind::Number || matches!(op, Op::Math { .. } | Op::Round { .. }))
+                .filter(|(_, kind)| *kind != Kind::Number || matches!(op, Op::Math { .. } | Op::Round { .. } | Op::Format { .. }))
                 .collect();
             assert_eq!(inputs, expected, "{name}");
         }

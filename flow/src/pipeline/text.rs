@@ -164,6 +164,30 @@ pub fn replace_text(text: &str, from: &str, to: &str) -> Result<String, String> 
     }
 }
 
+/// `number` rounded to a whole number (halves away from zero), with zeros
+/// in front up to `digits` digits; the sign does not count as a digit
+pub fn format_number(number: f64, digits: usize) -> Result<String, String> {
+    if digits > 64 {
+        return Err(format!("{digits} digits are more than the 64 a number can be padded to"));
+    }
+    let whole = number.round();
+    if !whole.is_finite() || whole.abs() >= 1e18 {
+        return Err(format!("{number} is too large to write as text"));
+    }
+    let whole = whole as i64;
+    let sign = if whole < 0 { "-" } else { "" };
+    Ok(format!("{sign}{:0digits$}", whole.unsigned_abs()))
+}
+
+/// The number written in `text`, ignoring spaces around it
+pub fn parse_number(text: &str) -> Result<f64, String> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| format!("\"{text}\" is not a number"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +212,19 @@ mod tests {
         assert_eq!(PathPartKind::Stem.apply("a/b/tex01.png"), "tex01");
         assert_eq!(PathPartKind::Extension.apply("a/b/tex01.png"), "png");
         assert_eq!(PathPartKind::Extension.apply("tex01"), "");
+        assert_eq!(format_number(4f64, 2).unwrap(), "04");
+        assert_eq!(format_number(4f64, 3).unwrap(), "004");
+        assert_eq!(format_number(123f64, 2).unwrap(), "123");
+        assert_eq!(format_number(2.5, 0).unwrap(), "3");
+        assert_eq!(format_number(-4f64, 2).unwrap(), "-04");
+        assert_eq!(format_number(0f64, 0).unwrap(), "0");
+        assert!(format_number(1e30, 2).is_err());
+        assert!(format_number(1f64, 65).is_err());
+        assert_eq!(parse_number("07").unwrap(), 7f64);
+        assert_eq!(parse_number(" -1.5 ").unwrap(), -1.5);
+        assert!(parse_number("tex").is_err());
+        assert!(parse_number("inf").is_err());
+        assert!(parse_number("").is_err());
     }
 
     #[test]

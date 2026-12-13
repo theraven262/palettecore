@@ -438,6 +438,19 @@ pub fn edit_op_rows(ui: &mut egui::Ui, op: &mut Op, choices: &Choices, only: Opt
                     row(ui, "from", &mut |ui| edit_txt(ui, "from", from, |ui, text| edit_path(ui, "from", text)));
                     row(ui, "to", &mut |ui| edit_txt(ui, "to", to, |ui, text| edit_path(ui, "to", text)));
                 }
+                Op::Format { input, digits } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.numbers));
+                    row(ui, "digits", &mut |ui| {
+                        let changed = edit_num(ui, "digits", digits, &choices.numbers, 0, |ui, digits| {
+                            ui.add(egui::DragValue::new(digits).range(0..=64)).changed()
+                        });
+                        ui.weak("zeros in front up to this many digits; rounded to a whole number");
+                        changed
+                    });
+                }
+                Op::Parse { input } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.texts));
+                }
             }
         });
     (changed, shown)
