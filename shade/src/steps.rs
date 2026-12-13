@@ -4,6 +4,7 @@
 use std::ops::RangeInclusive;
 
 use palettecore::palette_edit::{Operation, Setting, Step};
+use palettecore::color_palette::RangeDefinition;
 use eframe::egui;
 use palettecore_widgets::{edit_hue, edit_oklch_rgb8};
 
@@ -72,9 +73,13 @@ fn show_list(ui: &mut egui::Ui, model: &mut Model) {
         }
     });
     for (position, step) in model.steps.iter_mut().enumerate() {
+        let ranges = get_weighted_ranges(step, &model.definitions);
         ui.horizontal(|ui| {
             ui.checkbox(&mut step.enabled, "").on_hover_text("apply this step");
             let mut text = format!("{}. {}", position + 1, step.operation.get_name());
+            if !ranges.is_empty() {
+                text += &format!(" · {ranges}");
+            }
             if !step.label.is_empty() {
                 text += &format!(" · {}", step.label);
             }
@@ -84,6 +89,23 @@ fn show_list(ui: &mut egui::Ui, model: &mut Model) {
                 model.selected_step = Some(position);
             }
         });
+    }
+}
+
+/// The ranges a step works on, by its weights on their core colors: their
+/// names in definition order, the first two and a count after that, or
+/// "all ranges"
+fn get_weighted_ranges(step: &Step, definitions: &[RangeDefinition]) -> String {
+    let names: Vec<&str> = definitions
+        .iter()
+        .filter(|definition| definition.core.iter().any(|index| step.get_weight(*index) > 0f32))
+        .map(|definition| definition.name.as_str())
+        .collect();
+    match names.len() {
+        0 => String::new(),
+        all if all == definitions.len() && all > 2 => "all ranges".to_string(),
+        1 | 2 => names.join(", "),
+        more => format!("{}, {} +{}", names[0], names[1], more - 2),
     }
 }
 
@@ -109,29 +131,25 @@ fn show_settings(ui: &mut egui::Ui, model: &mut Model, position: usize) {
             Operation::Lightness { add } => {
                 edit_setting(ui, "Add", add, ranges, &create_slider(-50f32..=50f32));
             }
-            Operation::Hue { rotate, keep_lightness } => {
+            Operation::Hue { rotate } => {
                 edit_setting(ui, "Degrees", rotate, ranges, &create_slider(-180f32..=180f32));
-                edit_keep_lightness(ui, keep_lightness);
             }
-            Operation::SetHue { hue, keep_lightness } => {
+            Operation::SetHue { hue } => {
                 edit_setting(ui, "Hue", hue, ranges, &|ui, hue| {
                     edit_hue(ui, hue);
                 });
                 ui.label("");
                 ui.weak("along a range the hue turns the way the numbers go: 350 to 370 crosses red");
                 ui.end_row();
-                edit_keep_lightness(ui, keep_lightness);
             }
-            Operation::Chroma { scale, keep_lightness } => {
+            Operation::Chroma { scale } => {
                 edit_setting(ui, "Scale", scale, ranges, &create_slider(0f32..=3f32));
-                edit_keep_lightness(ui, keep_lightness);
             }
-            Operation::Tint { color, amount, keep_lightness } => {
+            Operation::Tint { color, amount } => {
                 ui.label("Color");
                 ui.vertical(|ui| edit_oklch_rgb8(ui, egui::Id::unique(("tint color", position)), color));
                 ui.end_row();
                 edit_setting(ui, "Amount", amount, ranges, &create_slider(0f32..=1f32));
-                edit_keep_lightness(ui, keep_lightness);
             }
             Operation::Replace { colors } => {
                 ui.label("Colors");
@@ -167,13 +185,6 @@ fn show_settings(ui: &mut egui::Ui, model: &mut Model, position: usize) {
             }
         }
     });
-}
-
-fn edit_keep_lightness(ui: &mut egui::Ui, keep_lightness: &mut bool) {
-    ui.label("");
-    ui.checkbox(keep_lightness, "Keep lightness")
-        .on_hover_text("give each color back its perceived lightness from before the step");
-    ui.end_row();
 }
 
 /// A slider over `span` that also takes typed values outside it

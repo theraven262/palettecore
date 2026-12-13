@@ -351,10 +351,12 @@ impl End {
         if amount == 0f32 {
             return color;
         }
+        // Hue and chroma changes keep perceived lightness, which every other
+        // calculation goes by
         let change_lch = |change: &dyn Fn(&mut Oklcha)| {
             let mut lch: Oklcha = get_color(color).inner.into_color();
             change(&mut lch);
-            get_rgb8(get_fitted(&get_color(color), lch, false))
+            get_rgb8(get_fitted(&get_color(color), lch, true))
         };
         match self {
             End::Derived => color,
@@ -987,7 +989,9 @@ mod tests {
         let arrived = lch(apply(operation(target, 1f32, HuePath::Shorter), orange));
         let difference = get_hue_change(arrived.hue.into_positive_degrees(), target, HuePath::Shorter);
         assert!(difference.abs() < 2f32, "{difference}");
-        assert!((arrived.l - lch(orange).l).abs() < 0.01, "{arrived:?}");
+        let perceived = |rgb: [u8; 3]| get_color(rgb).get_perceived_lightness();
+        let kept = perceived(apply(operation(target, 1f32, HuePath::Shorter), orange)) - perceived(orange);
+        assert!(kept.abs() < 0.5, "{kept}");
         // Half way goes half the turn, the way asked
         for (path, turn) in [(HuePath::Shorter, 50f32), (HuePath::Longer, -130f32)] {
             let half = lch(apply(operation(target, 0.5, path), orange)).hue.into_positive_degrees();
