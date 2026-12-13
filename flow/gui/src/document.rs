@@ -14,7 +14,7 @@ use eframe::egui::{
 use pal_flow::batch::{check_batch_paths, list_files};
 use pal_flow::pipeline::{
     create_setting, Expanded, GroupFile, Kind, Layer, NodeError, NodeFragment, NodeResult, Op, Output, OutputFormat, PaintKind,
-    Pipeline, Session, Value,
+    Pipeline, Session, Txt, Value,
     run_pipeline,
 };
 
@@ -733,7 +733,7 @@ impl Document {
             if let Some(Op::Paint { path, .. }) = pipeline.nodes.get_mut(&name) {
                 let params: Vec<String> = pipeline.params.keys().cloned().collect();
                 let per = params.iter().any(|param| param == "input").then_some("input");
-                *path = editor::create_layer_path(&format!("paint/{name}.png"), &params, per);
+                *path = Txt::Value(editor::create_layer_path(&format!("paint/{name}.png"), &params, per));
             }
             added = Some(name);
         });
@@ -1195,7 +1195,7 @@ impl Document {
             .check_structure(&[])
             .map_err(|problems| problems.join("; "))?;
         let param = &self.batch_param;
-        check_batch_paths(param, pipeline.outputs.values().map(|output| output.get_path()))?;
+        check_batch_paths(param, pipeline.get_output_path_sources().into_iter())?;
         if self.batch_directory.is_empty() {
             return Err("choose a directory to run over".to_string());
         }
@@ -1338,8 +1338,8 @@ impl Document {
                     height: size[1],
                 }
             }
-            // Numbers are shown as text
-            Value::Number(_) => {
+            // Numbers and text are shown as text
+            Value::Number(_) | Value::Text(_) => {
                 self.textures.remove(node);
                 return;
             }
@@ -1648,16 +1648,17 @@ impl Document {
                     Value::Image(image) => format!("{}×{} image", image.get_width(), image.get_height()),
                     Value::Mask(mask) => format!("{}×{} mask", mask.get_width(), mask.get_height()),
                     Value::Number(number) => format!("= {}", format_number(*number)),
+                    Value::Text(text) => format!("= \"{text}\""),
                 };
                 ui.weak(text);
             }
             Some(Err(NodeError::Failed(problem))) => {
                 ui.colored_label(ERROR_COLOR, problem);
             }
-            Some(Err(NodeError::Blocked { input })) => {
+            Some(Err(NodeError::Blocked { input, .. })) => {
                 ui.weak(format!("waiting for \"{input}\""));
             }
-            Some(Err(error @ (NodeError::Unconnected { .. } | NodeError::MissingParam { .. }))) => {
+            Some(Err(error @ (NodeError::Unconnected { .. } | NodeError::MissingParam { .. } | NodeError::Missing { .. }))) => {
                 ui.weak(error.to_string());
             }
             None => {
@@ -1795,11 +1796,15 @@ impl Document {
         else {
             return;
         };
-        if path.is_empty() {
-            ui.weak("Set a layer file in the inspector to paint.");
-            return;
-        }
-        let layer_path = match self.session.expand_path(&path) {
+        let layer_path = match path.get_node() {
+            Some(path_node) => self.session.get_text_path(path_node),
+            None if path.get_template().is_empty() => {
+                ui.weak("Set a layer file in the inspector to paint.");
+                return;
+            }
+            None => self.session.expand_path(path.get_template()),
+        };
+        let layer_path = match layer_path {
             Ok(layer_path) => layer_path,
             Err(problem) => {
                 ui.colored_label(ERROR_COLOR, problem);
@@ -1874,7 +1879,7 @@ impl Document {
                         _ => u64::MAX,
                     },
                     Value::Mask(mask) => mask.get_values().get(y * mask.get_width() + x).copied().unwrap_or_default() as u64,
-                    Value::Number(_) => u64::MAX,
+                    Value::Number(_) | Value::Text(_) => u64::MAX,
                 },
                 _ => u64::MAX,
             }
@@ -2087,6 +2092,7 @@ impl Document {
             images: other_nodes(Kind::Image),
             masks: other_nodes(Kind::Mask),
             numbers: other_nodes(Kind::Number),
+            texts: other_nodes(Kind::Text),
             ranges: palette
                 .map(|palette| {
                     let ranges = palette.get_range_set();
@@ -2181,6 +2187,7 @@ impl Document {
             images: vec![],
             masks: vec![],
             numbers: vec![],
+            texts: vec![],
             ranges: palette
                 .map(|palette| {
                     let ranges = palette.get_range_set();
@@ -2365,14 +2372,43 @@ impl Document {
             return;
         };
         let mut path = output.get_path().to_string();
+        let mut path_node = output.get_path_node().unwrap_or_default().to_string();
         let mut format = match &output {
             Output::Path(_) => OutputFormat::Auto,
             Output::Detailed { format, .. } => *format,
         };
+        // Text nodes can build the path, e.g. from parts of a batch file's
+        // name
+        let texts: Vec<&str> = pipeline
+            .nodes
+            .iter()
+            .filter(|(_, op)| op.get_output_kind() == Kind::Text)
+            .map(|(name, _)| name.as_str())
+            .collect();
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label("path");
-            changed |= ui.push_id(node, |ui| editor::edit_path(ui, "output", &mut path)).inner;
+            ui.push_id(node, |ui| {
+                if path_node.is_empty() {
+                    changed |= editor::edit_path(ui, "output", &mut path);
+                } else {
+                    ui.label(format!("← {path_node}"));
+                }
+                let label = match path_node.is_empty() {
+                    true => "written",
+                    false => "from a text node",
+                };
+                egui::ComboBox::from_id_salt("path source")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut path_node, String::new(), "written").changed();
+                        for text in &texts {
+                            changed |= ui.selectable_value(&mut path_node, text.to_string(), format!("← {text}")).changed();
+                        }
+                    })
+                    .response
+                    .on_hover_text("write the path here, or take it from a text node");
+            });
         });
         ui.horizontal(|ui| {
             ui.label("format");
@@ -2387,10 +2423,9 @@ impl Document {
         .response
         .on_hover_text("auto: indexed PNG unless the image has transparency");
         if changed {
-            let output = match format {
-                OutputFormat::Auto => Output::Path(path),
-                format => Output::Detailed { path, format },
-            };
+            // Written in the short form while nothing else is set
+            let mut output = Output::Detailed { path: Txt::Value(path), format };
+            output.set_path_node(&path_node);
             self.apply_change(&format!("output {node}"), |pipeline| {
                 pipeline.outputs.insert(node.to_string(), output);
             });
@@ -2406,8 +2441,9 @@ impl Document {
             .keys()
             .map(|node| {
                 let state = match (self.get_result(node), self.textures.get(&self.get_expanded_name(node))) {
-                    (Some(Ok(value)), _) if matches!(value.as_ref(), Value::Number(_)) => match value.as_ref() {
+                    (Some(Ok(value)), _) if matches!(value.as_ref(), Value::Number(_) | Value::Text(_)) => match value.as_ref() {
                         Value::Number(number) => NodeState::Number(format_number(*number)),
+                        Value::Text(text) => NodeState::Number(format!("\"{text}\"")),
                         _ => NodeState::Waiting(None),
                     },
                     (Some(Ok(_)), Some(textures)) => NodeState::Ready {
@@ -2416,7 +2452,7 @@ impl Document {
                         height: textures.height,
                     },
                     (Some(Err(NodeError::Failed(problem))), _) => NodeState::Failed(problem.clone()),
-                    (Some(Err(error @ (NodeError::Unconnected { .. } | NodeError::MissingParam { .. }))), _) => {
+                    (Some(Err(error @ (NodeError::Unconnected { .. } | NodeError::MissingParam { .. } | NodeError::Missing { .. }))), _) => {
                         NodeState::Waiting(Some(error.to_string()))
                     }
                     _ => NodeState::Waiting(None),
@@ -2474,7 +2510,7 @@ impl Document {
                 let set = mask.get_values()[y * mask.get_width() + x];
                 ui.strong(if set { "set" } else { "not set" });
             }
-            Value::Number(_) => (),
+            Value::Number(_) | Value::Text(_) => (),
         }
         if let Some(mask) = &self.overlay
             && let Some(Ok(value)) = self.get_result(mask)

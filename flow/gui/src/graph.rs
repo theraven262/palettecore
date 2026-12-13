@@ -31,6 +31,7 @@ const IMAGE_COLOR: Color32 = Color32::from_rgb(90, 170, 200);
 const MASK_COLOR: Color32 = Color32::from_rgb(210, 110, 200);
 const ERROR_COLOR: Color32 = Color32::from_rgb(230, 90, 90);
 const NUMBER_COLOR: Color32 = Color32::from_rgb(220, 190, 80);
+const TEXT_COLOR: Color32 = Color32::from_rgb(120, 200, 140);
 const OUTPUT_COLOR: Color32 = Color32::from_rgb(120, 200, 120);
 
 pub enum GraphAction {
@@ -243,12 +244,13 @@ fn get_kind_color(kind: Kind) -> Color32 {
         Kind::Image => IMAGE_COLOR,
         Kind::Mask => MASK_COLOR,
         Kind::Number => NUMBER_COLOR,
+        Kind::Text => TEXT_COLOR,
     }
 }
 
-/// Number nodes are small: their ports and their value
-fn is_number(pipeline: &Pipeline, node: &str) -> bool {
-    pipeline.nodes[node].get_output_kind() == Kind::Number && !matches!(pipeline.nodes[node], Op::Group { .. })
+/// Number and text nodes are small: their ports and their value
+fn is_value(pipeline: &Pipeline, node: &str) -> bool {
+    matches!(pipeline.nodes[node].get_output_kind(), Kind::Number | Kind::Text) && !matches!(pipeline.nodes[node], Op::Group { .. })
 }
 
 /// Groups put their result under the port rows, so output names fit
@@ -263,7 +265,7 @@ fn get_node_rect(pipeline: &Pipeline, node: &str, position: Pos2) -> Rect {
         // At least one row, for the output port
         (true, _) => (COLLAPSED_WIDTH, rows.max(ROW_HEIGHT + 2f32 * PADDING)),
         // Ports, then the value
-        _ if is_number(pipeline, node) => (COLLAPSED_WIDTH, rows.max(ROW_HEIGHT + 2f32 * PADDING) + ROW_HEIGHT),
+        _ if is_value(pipeline, node) => (COLLAPSED_WIDTH, rows.max(ROW_HEIGHT + 2f32 * PADDING) + ROW_HEIGHT),
         (false, true) => (NODE_WIDTH, rows + THUMBNAIL_SIZE + PADDING),
         (false, false) => (NODE_WIDTH, (THUMBNAIL_SIZE + 2f32 * PADDING).max(rows)),
     };
@@ -653,7 +655,8 @@ fn show_node(
     );
     match node_state.filter(|_| !collapsed) {
         Some(NodeState::Number(value)) => {
-            painter.text(
+            // A long text shows its end, which for paths is the file name
+            painter.with_clip_rect(rect.shrink(PADDING)).text(
                 rect.right_bottom() - Vec2::new(PADDING, PADDING),
                 egui::Align2::RIGHT_BOTTOM,
                 format!("= {value}"),
@@ -809,6 +812,7 @@ fn show_node(
             Kind::Image => "image",
             Kind::Mask => "mask",
             Kind::Number => "number",
+            Kind::Text => "text",
         };
         output.on_hover_text(match port.label.is_empty() {
             true => format!("{kind}: drag to an input"),

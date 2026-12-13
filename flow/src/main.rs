@@ -162,10 +162,9 @@ fn run(
     check_batch_paths(
         &batch_param,
         pipeline
-            .outputs
-            .values()
-            .map(|output| output.get_path())
-            .chain(dumps.iter().map(|dump| dump.path.as_str())),
+            .get_output_path_sources()
+            .into_iter()
+            .chain(dumps.iter().map(|dump| vec![dump.path.as_str()])),
     )?;
     let files = list_files(&PathBuf::from(&directory))?;
     let failures = run_parallel(

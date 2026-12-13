@@ -157,6 +157,11 @@ impl Pipeline {
             }
         }
         self.outputs.shift_remove(name);
+        for output in self.outputs.values_mut() {
+            if output.get_path_node() == Some(name) {
+                output.set_path_node("");
+            }
+        }
         self.layout.shift_remove(name);
         self.collapsed.retain(|collapsed| collapsed != name);
     }
@@ -205,7 +210,12 @@ impl Pipeline {
             .collect();
         self.outputs = std::mem::take(&mut self.outputs)
             .into_iter()
-            .map(|(name, output)| (rename(name), output))
+            .map(|(name, mut output)| {
+                if output.get_path_node() == Some(old) {
+                    output.set_path_node(new);
+                }
+                (rename(name), output)
+            })
             .collect();
         self.layout = std::mem::take(&mut self.layout)
             .into_iter()
@@ -218,7 +228,7 @@ impl Pipeline {
 
 #[cfg(test)]
 mod tests {
-    use super::super::format::{Input, Kind, OP_GROUPS};
+    use super::super::format::{Input, Kind, OP_GROUPS, Output};
     use super::super::number::Num;
     use super::*;
 
@@ -277,6 +287,25 @@ mod tests {
     }
 
     #[test]
+    fn text_links_and_output_paths_follow_renames_and_removals() {
+        let mut pipeline = Pipeline::parse(
+            r#"Pipeline(palette: (image: "p.png", ranges: "r.ranges"), nodes: {
+                "name": Text(value: "{input}"),
+                "a": Load(path: (node: "name", value: "x.png")),
+            }, outputs: { "a": (path: (node: "name")) })"#,
+        )
+        .unwrap();
+        pipeline.rename_node("name", "file").unwrap();
+        let Op::Load { path } = &pipeline.nodes["a"] else { panic!() };
+        assert_eq!(path.get_node(), Some("file"));
+        assert_eq!(pipeline.outputs["a"].get_path_node(), Some("file"));
+        pipeline.remove_node("file");
+        let Op::Load { path } = &pipeline.nodes["a"] else { panic!() };
+        assert_eq!(path.get_active_template(), Some("x.png"));
+        assert_eq!(pipeline.outputs["a"], Output::Path(String::new()));
+    }
+
+    #[test]
     fn adding_and_removing_nodes() {
         let mut pipeline = parse(r#""a": Load(path: "x.png"), "c": Invert(input: "a"),"#);
         let op = Op::create("Invert", "a", "", "").unwrap();
@@ -302,10 +331,13 @@ mod tests {
                 }
             }
             assert!(op.get_input_slots().iter().all(|slot| slot.node == Some("z")), "{name}");
-            // The listing by field predates numeric settings
+            // The listing by field predates numeric and text settings
+            let texts: Vec<&str> = op.get_texts().into_iter().map(|(field, _)| field).collect();
             let inputs: Vec<(&str, Kind)> = op
-                .get_inputs()
+                .get_input_slots()
                 .into_iter()
+                .filter(|slot| !texts.contains(&slot.field))
+                .filter_map(|slot| Some((slot.node?, slot.kind)))
                 .filter(|(_, kind)| *kind != Kind::Number || matches!(op, Op::Math { .. } | Op::Round { .. }))
                 .collect();
             let expected: Vec<(&str, Kind)> = op

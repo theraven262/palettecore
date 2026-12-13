@@ -113,12 +113,14 @@ impl Op {
     /// but its inputs
     pub fn get_setting_names(&self) -> Vec<String> {
         let probe = format!("{}(__no_such_field__: 0)", self.get_name());
-        // An amount is a value as often as an input
+        // An amount is a value as often as an input, and a text setting
+        // holds a template
+        let texts: Vec<&str> = self.get_texts().into_iter().map(|(field, _)| field).collect();
         let inputs: Vec<String> = self
             .get_input_slots()
             .iter()
             .map(|slot| slot.field.to_string())
-            .filter(|field| field != "amount")
+            .filter(|field| field != "amount" && !texts.contains(&field.as_str()))
             .collect();
         match ron::from_str::<Op>(&probe).map_err(|error| error.code) {
             Err(ron::error::Error::NoSuchStructField { expected, .. }) => expected
@@ -466,7 +468,15 @@ impl Pipeline {
         pipeline.outputs = self
             .outputs
             .iter()
-            .map(|(name, output)| (names.get(name).cloned().unwrap_or_else(|| name.clone()), output.clone()))
+            .map(|(name, output)| {
+                let mut output = output.clone();
+                if let Some(path_node) = output.get_path_node()
+                    && let Some(resolved) = names.get(path_node)
+                {
+                    output.set_path_node(&resolved.clone());
+                }
+                (names.get(name).cloned().unwrap_or_else(|| name.clone()), output)
+            })
             .collect();
         if !reader.problems.is_empty() {
             let mut seen = HashSet::new();
@@ -901,7 +911,7 @@ mod tests {
         // A name reads a number node
         assert_eq!(op.apply_setting("width", "\"wide\"").unwrap().get_setting("width").as_deref(), Some("\"wide\""));
         // Strings with commas and brackets stay whole
-        let load = Op::Load { path: "a, (b).png".to_string() };
+        let load = Op::Load { path: "a, (b).png".into() };
         assert_eq!(load.get_setting("path").as_deref(), Some(r#""a, (b).png""#));
     }
 

@@ -16,7 +16,9 @@ pal-flow remap -p <palette> -d <ranges> -r <map> -s <source dir> -t <target dir>
   pipeline. Values are paths relative to the working directory.
 - `--batch input=dir` runs the pipeline once per file in `dir`, with `input` set
   to that file, in parallel. Every output path must then contain `{input}` or
-  `{input_stem}`.
+  `{input_stem}`, or be built by text nodes from text that does. Other
+  inputs, such as a mask for each texture, are found by building their paths
+  from the batch file's name (see [Text](#text)).
 - `--dump node=path` also saves an intermediate node. Masks are saved as
   grayscale.
 - `validate` checks the structure, parameters, range names and maps without
@@ -73,7 +75,11 @@ map or palette it reads, in another program updates the window too.
   graph shows it; in the Preview, it is shown in a pane beside the node
   opened, so it stays in view while you paint.
 - **Inspector:** the selected node's name and settings, and whether it is
-  written to a file.
+  written to a file. An output path is written there or taken from a text
+  node ("from a text node" beside the path).
+- **Numbers and text:** number nodes (yellow ports) and text nodes (green
+  ports) are small and show their value. A setting connected to one shows
+  "← node" in the inspector, with × to go back to its own value.
 - **Preview:** zoomable (Ctrl+scroll); point at a pixel to see its index,
   range and real lightness. Masks of the same size can be drawn over an
   image. **Wrap** repeats the image over the whole view to check how it
@@ -87,7 +93,8 @@ map or palette it reads, in another program updates the window too.
   brush index comes from the palette menu, grouped by range. "Show" switches between the layer
   over its reference and the result of any node of the same size, to paint
   while watching it. Strokes undo one at a time; layers are written with
-  Ctrl+S.
+  Ctrl+S. A layer whose path comes from a text node is painted at the path
+  that node gives now, e.g. for the batch file the parameter names.
 - **Run** writes the outputs, **Batch** runs once per file of a folder.
 - Ctrl+S saves (comments inside the pipeline are not kept), Ctrl+Z and
   Ctrl+Shift+Z undo and redo.
@@ -104,6 +111,7 @@ Pipeline(
     outputs: {
         "node": "{out}/{input_stem}.png",
         "other": (path: "x.png", format: Rgba),   // Auto (default) | Indexed | Rgba
+        "third": (path: (node: "out_path")),       // a path built by text nodes
     },
 )
 ```
@@ -165,9 +173,10 @@ operations.
 | Node | Fields | Result |
 |---|---|---|
 | **Sources** | | |
-| `Load` | `path` | image, quantised to the nearest palette color; real lightness from the source pixels |
+| `Load` | `path` | image, quantised to the nearest palette color; real lightness from the source pixels. A missing file gives no value, which `Fallback` can replace |
+| `Fallback` | `kind: Image\|Mask\|Number\|Text, input, otherwise` | `input`, or `otherwise` where `input` has no value because a file it depends on, directly or through other nodes, is missing. Other failures are not replaced |
 | `Paint` | `path, kind: Image\|Mask, reference` (optional), `width, height` | a layer painted in the editor and kept in its own file (`path`, may use parameters such as `{input_stem}` for one layer per texture; a missing file is an empty layer). Image layers hold palette indices, unpainted pixels transparent; mask layers are set where painted. `reference` sets the size, `width` and `height` apply without one |
-| `Fill` | `width, height, index` | image of one palette index |
+| `Fill` | `width, height, index` (optional) | image of one palette index; fully transparent without `index`, an empty image for `Fallback` (with `AlphaMask`, an empty mask) |
 | `Gradient` | `width, height, range, from, to, direction: Horizontal\|Vertical, falloff: Linear\|Circle\|CircleReversed` (optional, default `Linear`) | image in `range`, real lightness `from`→`to` (0–1) from the first pixel to the last. `Circle` follows a quarter circle, steep at `from` and flat at `to`; `CircleReversed` is flat at `from` and steep at `to` |
 | **Ranges** | | |
 | `Remap` | `input, map` | mapped ranges re-quantised from real lightness; unmapped ranges unchanged. `map` lists `(source, target)` range pairs, `[("Red", "Blue")]`, or is the path of a `.map` file holding such a list |
@@ -200,9 +209,16 @@ operations.
 | `Math` | `op: Add\|Subtract\|Multiply\|Divide\|Modulo\|Min\|Max, a, b` | `a op b`; `a` and `b` are numbers or number nodes. Modulo never gives a negative result for a positive `b` (−1 mod 16 = 15); dividing by zero is an error |
 | `Round` | `input, mode: Nearest\|Down\|Up` (optional, default `Nearest`) | the number rounded; Nearest rounds halves away from zero |
 | `Size` | `input, axis: Width\|Height` | the width or height of an image |
+| **Text** | | |
+| `Text` | `value` | the text with `{param}` and `{param_stem}` filled in |
+| `Join` | `first, second` | `first` followed by `second` |
+| `PathPart` | `input, part: Folder\|Name\|Stem\|Extension` | a part of a path: the folder, the file name, the name without extension, or the extension without its dot |
+| `Slice` | `input, start` (optional, default 0), `end` (optional) | the characters from `start` up to `end` (to the end without one); negative positions count from the end, so `start: -2` gives the last two characters |
+| `Split` | `input, separator, index` (optional, default 0) | piece `index` of the text cut at every `separator`; negative indices count from the end. A piece that is not there is an error |
+| `Replace` | `input, from, to` | the text with every `from` replaced by `to` |
 | **Groups** | | |
 | `Group` | `path, inputs` (optional), `settings` (optional) | the nodes of a group file used as one node; see [Groups](#groups) |
-| `Input` | `kind: Image\|Mask` | in group files only: an input of the group |
+| `Input` | `kind: Image\|Mask\|Number\|Text` | in group files only: an input of the group |
 
 ## Numbers
 
@@ -226,6 +242,33 @@ disconnected (× in the inspector, or the port's menu). The `amount` port
 takes a number, or an image to read per pixel.
 Groups can have `Input(kind: Number)` inputs, which the group node connects
 to a number node or gives a value: `inputs: {"base": "wall", "length": 64}`.
+`Input(kind: Text)` inputs are connected to text nodes.
+
+## Text
+
+Text settings (the paths of `Load` and `Paint`, the parts of `Join`, the
+separator of `Split`, `from` and `to` of `Replace`, and output paths) take a
+template, where `{param}` and `{param_stem}` are filled in, or a text node,
+whose text they use as it is:
+
+```ron
+"name": Text(value: "{input_stem}"),                       // "tex01"
+"number": Slice(input: "name", start: 3),                  // "01"
+"mask_start": Join(first: "{masks}/mask", second: (node: "number")),
+"mask_path": Join(first: (node: "mask_start"), second: ".png"),
+"mask_file": Load(path: (node: "mask_path")),
+"empty": Fill(width: 64, height: 64),
+"mask_image": Fallback(kind: Image, input: "mask_file", otherwise: "empty"),
+"mask": AlphaMask(input: "mask_image"),
+```
+
+Run with `--batch input=textures --set masks=some/folder`, every texture
+gets the mask with its number, from another folder; textures without one get
+the empty image, so nothing is combined. A path given by a text node is
+relative to the pipeline file like any other. As with numbers, a setting
+connected in the editor keeps its template, `path: (node: "mask_path",
+value: "x.png")`, which comes back when the node is disconnected. An output
+path is built the same way: `"result": (path: (node: "out_path"))`.
 
 ## Groups
 

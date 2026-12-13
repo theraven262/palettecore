@@ -8,6 +8,7 @@ mod noise;
 mod number;
 mod session;
 mod template;
+mod text;
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub use format::{
     Amount, Direction, DitherPattern, Falloff, Input, InputSlot, Kind, MapSource, MirrorAxis, OP_GROUPS, Op, Output, OutputFormat,
-    GroupShape, PaintKind, PaletteSource, Pipeline, RonText, ShapeCache,
+    FileSource, GroupShape, PaintKind, PaletteSource, Pipeline, RonText, ShapeCache,
 };
 pub use edit::NodeFragment;
 pub use group::{Expanded, GroupFile, create_setting};
@@ -23,6 +24,7 @@ pub use layer::Layer;
 pub use number::{MathOp, Num, NumberSlot, NumberValue, RoundMode, SizeAxis};
 pub use graph::Structure;
 pub use session::{NodeError, NodeResult, Session, Value};
+pub use text::{PathPartKind, Txt};
 
 use palettecore::color_palette::ImageFormat;
 
@@ -93,21 +95,30 @@ pub fn run_pipeline(
     let mut session = Session::new(base_dir);
     session.set_params(params);
     session.evaluate(pipeline, &structure.order)?;
-    // Blocked nodes only repeat the failure of a node before them
-    let failures: Vec<String> = structure
-        .order
-        .iter()
-        .filter_map(|node| match session.get_result(node) {
-            Some(Err(
-                error @ (NodeError::Failed(_)
-                | NodeError::Unconnected { .. }
-                | NodeError::MissingParam { .. }),
-            )) => {
-                Some(format!("node \"{node}\": {error}"))
-            }
-            _ => None,
-        })
+    // Only what the outputs need counts: a missing file a Fallback
+    // replaces is no failure. Blocked nodes repeat the failure of a node
+    // before them, so each failed root is traced back to its cause
+    let roots: Vec<&str> = pipeline
+        .get_output_roots()
+        .into_iter()
+        .chain(dumps.iter().map(|dump| dump.node.as_str()))
         .collect();
+    let mut failures: Vec<String> = vec![];
+    for root in roots {
+        let mut node = root;
+        while let Some(Err(error)) = session.get_result(node) {
+            match error {
+                NodeError::Blocked { input, .. } => node = input,
+                error => {
+                    let failure = format!("node \"{node}\": {error}");
+                    if !failures.contains(&failure) {
+                        failures.push(failure);
+                    }
+                    break;
+                }
+            }
+        }
+    }
     match failures.as_slice() {
         [] => (),
         [failure] => return Err(failure.clone()),
@@ -165,6 +176,35 @@ mod tests {
         let written = pipeline.create_text().unwrap();
         assert!(written.contains(r#"map: [("Red", "Blue")]"#), "{written}");
         assert_eq!(Pipeline::parse(&written).unwrap(), pipeline);
+    }
+
+    #[test]
+    fn text_settings_and_output_paths_read_back_unchanged() {
+        let mut pipeline = Pipeline::parse(
+            r#"Pipeline(palette: (image: "p", ranges: "r"), params: ["input", "out"], nodes: {
+                "name": Text(value: "{input_stem}"),
+                "path": Join(first: "{out}/", second: (node: "name")),
+                "a": Load(path: "{input}"),
+                "b": Load(path: (node: "path", value: "x.png")),
+                "empty": Fill(width: 4, height: 4),
+                "c": Fallback(kind: Image, input: "b", otherwise: "empty"),
+            }, outputs: {"a": "{out}/a.png", "c": (path: (node: "path"))})"#,
+        )
+        .unwrap();
+        assert_eq!(pipeline.outputs["c"].get_path_node(), Some("path"));
+        assert_eq!(pipeline.get_output_roots(), ["a", "c", "path"]);
+        assert_eq!(pipeline.get_output_path_sources(), [vec!["{out}/a.png"], vec!["{out}/", "{input_stem}"]]);
+        let written = pipeline.create_text().unwrap();
+        assert_eq!(Pipeline::parse(&written).unwrap(), pipeline, "{written}");
+        // Disconnected, an output path goes back to its template
+        let output = pipeline.outputs.get_mut("c").unwrap();
+        output.set_path_node("");
+        assert_eq!(*output, Output::Path(String::new()));
+        output.set_path_node("name");
+        assert_eq!(output.get_path_node(), Some("name"));
+        // Old pipelines read Fill's index as set
+        let old = Pipeline::parse(r#"Pipeline(palette: (image: "p", ranges: "r"), nodes: {"f": Fill(width: 1, height: 1, index: 3)}, outputs: {})"#).unwrap();
+        assert!(matches!(&old.nodes["f"], Op::Fill { index: Some(Num::Value(3)), .. }));
     }
 
     #[test]

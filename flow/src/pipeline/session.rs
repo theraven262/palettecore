@@ -13,17 +13,19 @@ use palettecore::color_palette::{
     PaletteIndex, PaletteMapping, PaletteRangeName, RangeId, RangeSelector,
 };
 
-use super::format::{Amount, Direction, Input, MapSource, Op, PaintKind, Pipeline};
+use super::format::{Amount, Direction, FileSource, Input, MapSource, Op, PaintKind, Pipeline};
 use super::number::{Num, SizeAxis};
 use super::dither::create_dither_mask;
 use super::layer::Layer;
 use super::noise::get_noise;
 use super::template::{expand_template, get_template_keys};
+use super::text::{replace_text, slice_text, split_text};
 
 pub enum Value {
     Image(IndexedImage),
     Mask(Mask),
     Number(f64),
+    Text(String),
 }
 
 /// Why a node has no value
@@ -31,8 +33,11 @@ pub enum Value {
 pub enum NodeError {
     /// The node itself failed
     Failed(String),
-    /// An input of the node has no value
-    Blocked { input: String },
+    /// A file the node reads does not exist
+    Missing { path: PathBuf },
+    /// An input of the node has no value; `missing` is the file whose
+    /// absence caused it, when that is the only cause
+    Blocked { input: String, missing: Option<PathBuf> },
     /// A required input is not connected to any node
     Unconnected { field: String },
     /// A path of the node uses a parameter without a value
@@ -43,9 +48,24 @@ impl fmt::Display for NodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NodeError::Failed(problem) => write!(f, "{problem}"),
-            NodeError::Blocked { input } => write!(f, "input \"{input}\" has no value"),
+            NodeError::Missing { path } => write!(f, "{} does not exist", path.display()),
+            NodeError::Blocked { input, missing: None } => write!(f, "input \"{input}\" has no value"),
+            NodeError::Blocked { input, missing: Some(path) } => {
+                write!(f, "input \"{input}\" has no value: {} does not exist", path.display())
+            }
             NodeError::Unconnected { field } => write!(f, "input \"{field}\" is not connected"),
             NodeError::MissingParam { param } => write!(f, "parameter {{{param}}} has no value"),
+        }
+    }
+}
+
+impl NodeError {
+    /// The missing file this comes from, where nothing else failed: what a
+    /// Fallback replaces
+    pub fn get_missing(&self) -> Option<&Path> {
+        match self {
+            NodeError::Missing { path } | NodeError::Blocked { missing: Some(path), .. } => Some(path),
+            _ => None,
         }
     }
 }
@@ -90,6 +110,8 @@ struct Key {
     inputs: Vec<u64>,
     /// Files read, or why their path could not be formed
     files: Vec<Result<FileStamp, String>>,
+    /// Templates filled in with the parameters, which change with them
+    texts: Vec<Result<String, String>>,
 }
 
 struct Entry {
@@ -168,6 +190,24 @@ impl Session {
         self.entries.get(node).map(|entry| &entry.result)
     }
 
+    /// The text `node` gave in the last evaluation
+    pub fn get_text(&self, node: &str) -> Option<&str> {
+        match self.get_result(node) {
+            Some(Ok(value)) => match value.as_ref() {
+                Value::Text(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The absolute path a text node gives, as a path setting reads it
+    pub fn get_text_path(&self, node: &str) -> Result<PathBuf, String> {
+        self.get_text(node)
+            .map(|text| self.base_dir.join(text))
+            .ok_or_else(|| format!("\"{node}\" has no text"))
+    }
+
     /// Evaluates the nodes in `order`, which lists inputs before their
     /// users, and returns the nodes that were recomputed. A failing node
     /// only blocks the nodes depending on it; the whole evaluation fails only
@@ -232,10 +272,14 @@ impl Session {
                 .map(|(input, _)| self.entries.get(*input).map_or(0, |entry| entry.generation))
                 .collect(),
             files: op
-                .get_file_templates()
+                .get_files()
                 .into_iter()
-                .map(|template| {
-                    self.expand_path(template).map(|path| match self.layers.get(&path) {
+                .map(|file| {
+                    let path = match file {
+                        FileSource::Template(template) => self.expand_path(template),
+                        FileSource::Node(node) => self.get_text_path(node),
+                    };
+                    path.map(|path| match self.layers.get(&path) {
                         Some(layer) => FileStamp {
                             path,
                             modified: None,
@@ -245,6 +289,11 @@ impl Session {
                         None => FileStamp::read(path),
                     })
                 })
+                .collect(),
+            texts: op
+                .get_active_templates()
+                .into_iter()
+                .map(|template| expand_template(template, &self.params))
                 .collect(),
         }
     }
@@ -258,7 +307,7 @@ impl Session {
             return Err(NodeError::Unconnected { field: slot.field.to_string() });
         }
         let missing = op
-            .get_file_templates()
+            .get_active_templates()
             .into_iter()
             .filter_map(|template| get_template_keys(template).ok())
             .flatten()
@@ -272,18 +321,42 @@ impl Session {
                 param: param.to_string(),
             });
         }
+        let blocked_by = |input: &str, error: Option<&NodeError>| NodeError::Blocked {
+            input: input.to_string(),
+            missing: error.and_then(NodeError::get_missing).map(Path::to_path_buf),
+        };
+        if let Op::Fallback { input, otherwise, .. } = op {
+            let chosen = match self.get_result(input) {
+                Some(Ok(value)) => return Ok(Arc::clone(value)),
+                Some(Err(error)) if error.get_missing().is_some() => otherwise,
+                other => return Err(blocked_by(input, other.and_then(|result| result.as_ref().err()))),
+            };
+            return match self.get_result(chosen) {
+                Some(Ok(value)) => Ok(Arc::clone(value)),
+                other => Err(blocked_by(chosen, other.and_then(|result| result.as_ref().err()))),
+            };
+        }
         let mut inputs = HashMap::new();
+        // A missing file blocks the node only where nothing else failed, so
+        // that a Fallback never hides another problem
+        let mut blocked: Option<NodeError> = None;
         for (input, _) in op.get_inputs() {
             match self.get_result(input) {
                 Some(Ok(value)) => {
                     inputs.insert(input, Arc::clone(value));
                 }
-                _ => {
-                    return Err(NodeError::Blocked {
-                        input: input.to_string(),
-                    });
+                other => {
+                    let error = blocked_by(input, other.and_then(|result| result.as_ref().err()));
+                    match (&blocked, error.get_missing()) {
+                        (_, None) => return Err(error),
+                        (None, Some(_)) => blocked = Some(error),
+                        (Some(_), Some(_)) => (),
+                    }
                 }
             }
+        }
+        if let Some(error) = blocked {
+            return Err(error);
         }
         let files = key
             .files
@@ -291,6 +364,11 @@ impl Session {
             .map(|file| file.as_ref().map(|stamp| stamp.path.as_path()).map_err(Clone::clone))
             .collect::<Result<Vec<_>, _>>()
             .map_err(NodeError::Failed)?;
+        if op.needs_files()
+            && let Some(path) = files.iter().find(|path| !path.exists() && !self.layers.contains_key(**path))
+        {
+            return Err(NodeError::Missing { path: path.to_path_buf() });
+        }
         let get_layer = |path: &Path| -> Result<Option<Layer>, String> {
             match self.layers.get(path) {
                 Some(layer) => Ok(Some(layer.layer.as_ref().clone())),
@@ -304,6 +382,14 @@ impl Session {
             _ => None,
         };
         let op = op.resolve_numbers(&get_number).map_err(NodeError::Failed)?;
+        // Text settings take their templates filled in, or their nodes' text
+        let get_text = |node: &str| match inputs.get(node).map(|value| value.as_ref()) {
+            Some(Value::Text(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let op = op
+            .resolve_texts(&|template| expand_template(template, &self.params), &get_text)
+            .map_err(NodeError::Failed)?;
         evaluate_op(palette, &op, &inputs, &files, &get_layer)
             .map(Arc::new)
             .map_err(NodeError::Failed)
@@ -326,6 +412,7 @@ impl Session {
             Value::Image(image) => palette.save_image_as(image, path, format).map(|_| ()),
             Value::Mask(mask) => mask.save(path),
             Value::Number(number) => return Err(format!("node \"{node}\" is the number {number}, not an image to write")),
+            Value::Text(text) => return Err(format!("node \"{node}\" is the text \"{text}\", not an image to write")),
         }
         .map_err(|error| error.to_string())
     }
@@ -336,7 +423,11 @@ impl Session {
             .outputs
             .iter()
             .map(|(node, output)| {
-                let path = self.expand_path(output.get_path())?;
+                let path = match output.get_path_node() {
+                    Some(path_node) => self.get_text_path(path_node),
+                    None => self.expand_path(output.get_path()),
+                }
+                .map_err(|problem| format!("output of \"{node}\": {problem}"))?;
                 self.save_node(node, &path, output.get_format())
                     .map_err(|problem| format!("output of \"{node}\": {problem}"))?;
                 Ok(path)
@@ -446,6 +537,10 @@ fn evaluate_op(
         Value::Image(image) => image,
         _ => unreachable!("kinds are checked before evaluation"),
     };
+    let get_text = |node: &str| match inputs[node].as_ref() {
+        Value::Text(text) => text.as_str(),
+        _ => unreachable!("kinds are checked before evaluation"),
+    };
     let get_mask = |node: &str| match inputs[node].as_ref() {
         Value::Mask(mask) => mask,
         _ => unreachable!("kinds are checked before evaluation"),
@@ -528,11 +623,11 @@ fn evaluate_op(
         } => {
             let (width, height) = (width.get(), height.get());
             check_size(width, height)?;
-            Value::Image(
-                palette
-                    .create_filled_image(width, height, PaletteIndex::from(index.get()))
-                    .map_err(wrap_error)?,
-            )
+            Value::Image(match index {
+                Some(index) => palette.create_filled_image(width, height, PaletteIndex::from(index.get())),
+                None => palette.create_indexed_image(width, height, &vec![None; width * height]),
+            }
+            .map_err(wrap_error)?)
         }
         Op::Gradient {
             width,
@@ -737,6 +832,7 @@ fn evaluate_op(
             input,
             quarter_turns,
         } => Value::Image(get_image(input).rotate(quarter_turns.get())),
+        Op::Fallback { .. } => unreachable!("fallbacks pass on their inputs' values"),
         Op::Number { value } => Value::Number(*value),
         Op::Math { op, a, b } => Value::Number(op.apply(a.get(), b.get())?),
         Op::Round { input, mode } => match inputs[input.as_str()].as_ref() {
@@ -749,6 +845,19 @@ fn evaluate_op(
                 SizeAxis::Width => image.get_width(),
                 SizeAxis::Height => image.get_height(),
             } as f64)
+        }
+        // Templates and text settings were filled in before
+        Op::Text { value } => Value::Text(value.clone()),
+        Op::Join { first, second } => Value::Text(format!("{}{}", first.get_template(), second.get_template())),
+        Op::PathPart { input, part } => Value::Text(part.apply(get_text(input))),
+        Op::Slice { input, start, end } => {
+            Value::Text(slice_text(get_text(input), start.get(), end.as_ref().map(Num::get)))
+        }
+        Op::Split { input, separator, index } => {
+            Value::Text(split_text(get_text(input), separator.get_template(), index.get())?)
+        }
+        Op::Replace { input, from, to } => {
+            Value::Text(replace_text(get_text(input), from.get_template(), to.get_template())?)
         }
     })
 }
@@ -1063,7 +1172,7 @@ mod tests {
         assert!(matches!(session.get_result("bad"), Some(Err(NodeError::Failed(_)))));
         assert_eq!(
             session.get_result("inverse").unwrap().as_ref().err(),
-            Some(&NodeError::Blocked { input: "bad".to_string() })
+            Some(&NodeError::Blocked { input: "bad".to_string(), missing: None })
         );
         assert!(matches!(session.get_result("fine"), Some(Ok(_))));
 
@@ -1071,10 +1180,117 @@ mod tests {
         // file exists
         let mut session = create_session(&dir, "later.png");
         evaluate(&mut session, &pipeline);
-        assert!(matches!(session.get_result("src"), Some(Err(NodeError::Failed(_)))));
+        assert!(matches!(session.get_result("src"), Some(Err(NodeError::Missing { .. }))));
         std::fs::copy(dir.join("texture.png"), dir.join("later.png")).unwrap();
         evaluate(&mut session, &pipeline);
         assert!(matches!(session.get_result("fine"), Some(Ok(_))));
+    }
+
+    #[test]
+    fn text_nodes_build_paths_and_fallbacks_replace_missing_files() {
+        let dir = create_fixture("text");
+        std::fs::create_dir_all(dir.join("masks")).unwrap();
+        image::RgbaImage::from_fn(4, 4, |x, _| image::Rgba([255, 255, 255, if x < 2 { 255 } else { 0 }]))
+            .save(dir.join("masks/mask01.png"))
+            .unwrap();
+        let pipeline = Pipeline::parse(
+            r#"Pipeline(
+                palette: (image: "palette.png", ranges: "test.ranges"),
+                params: ["input", "masks"],
+                nodes: {
+                    "src": Load(path: "{input}"),
+                    "name": Text(value: "{input_stem}"),
+                    "number": Slice(input: "name", start: -2),
+                    "folder": Join(first: "{masks}/mask", second: (node: "number")),
+                    "path": Join(first: (node: "folder"), second: ".png"),
+                    "mask_image": Load(path: (node: "path")),
+                    "empty": Fill(width: 4, height: 4),
+                    "mask_or_empty": Fallback(kind: Image, input: "mask_image", otherwise: "empty"),
+                    "mask": AlphaMask(input: "mask_or_empty"),
+                    "red": Fill(width: 4, height: 4, index: 6),
+                    "result": Combine(base: "src", over: "red", mask: "mask"),
+                    "piece": Split(input: "name", separator: "x", index: -1),
+                    "renamed": Replace(input: "name", from: "tex", to: "out"),
+                    "ext": PathPart(input: "path", part: Extension),
+                    "broken": Fallback(kind: Image, input: "bad", otherwise: "empty"),
+                    "bad": Remap(input: "src", map: [("Gray", "Nope")]),
+                },
+                outputs: {},
+            )"#,
+        )
+        .unwrap();
+        std::fs::copy(dir.join("texture.png"), dir.join("tex01.png")).unwrap();
+        std::fs::copy(dir.join("texture.png"), dir.join("tex02.png")).unwrap();
+        let mut session = Session::new(&dir);
+        let set_input = |session: &mut Session, input: &str| {
+            session.set_params(HashMap::from([
+                ("input".to_string(), input.to_string()),
+                ("masks".to_string(), "masks".to_string()),
+            ]))
+        };
+        set_input(&mut session, "tex01.png");
+        evaluate(&mut session, &pipeline);
+        assert_eq!(session.get_text("path"), Some("masks/mask01.png"));
+        assert_eq!(session.get_text("piece"), Some("01"));
+        assert_eq!(session.get_text("renamed"), Some("out01"));
+        assert_eq!(session.get_text("ext"), Some("png"));
+        let get_indices = |session: &Session| match session.get_result("result") {
+            Some(Ok(value)) => match value.as_ref() {
+                Value::Image(image) => image.get_indices().iter().map(|index| index.get_position()).collect::<Vec<_>>(),
+                _ => panic!(),
+            },
+            other => panic!("{:?}", other.map(|result| result.as_ref().err())),
+        };
+        // Red where the mask is opaque: the first two columns
+        let indices = get_indices(&session);
+        assert!(indices.iter().enumerate().filter(|(position, _)| position % 4 < 2).all(|(_, index)| *index == 6));
+        // A fallback passes on other failures
+        assert!(matches!(
+            session.get_result("broken"),
+            Some(Err(NodeError::Blocked { input, missing: None })) if input == "bad"
+        ));
+
+        // No mask02: the fallback gives the empty image, so nothing is red
+        set_input(&mut session, "tex02.png");
+        evaluate(&mut session, &pipeline);
+        assert!(matches!(session.get_result("mask_image"), Some(Err(NodeError::Missing { .. }))));
+        assert!(matches!(
+            session.get_result("mask_or_empty"),
+            Some(Ok(value)) if matches!(value.as_ref(), Value::Image(image) if image.get_pixels().iter().all(|pixel| pixel.get_alpha() == 0f32))
+        ));
+        let source: Vec<usize> = match session.get_result("src") {
+            Some(Ok(value)) => match value.as_ref() {
+                Value::Image(image) => image.get_indices().iter().map(|index| index.get_position()).collect(),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        assert_eq!(get_indices(&session), source);
+
+        // Once the mask exists, it is read
+        std::fs::copy(dir.join("masks/mask01.png"), dir.join("masks/mask02.png")).unwrap();
+        evaluate(&mut session, &pipeline);
+        assert!(matches!(session.get_result("mask_image"), Some(Ok(_))));
+    }
+
+    #[test]
+    fn missing_files_block_as_missing_only_without_other_failures() {
+        let dir = create_fixture("missing");
+        let pipeline = parse(
+            r#""gone": Load(path: "gone.png"),
+               "src": Load(path: "{input}"),
+               "bad": RangeMask(input: "src", ranges: ["Nope"]),
+               "inverted": Invert(input: "gone"),
+               "both": SetAlpha(input: "gone", mask: "bad"),
+               "caught": Fallback(kind: Image, input: "inverted", otherwise: "src"),
+               "not_caught": Fallback(kind: Image, input: "both", otherwise: "src"),"#,
+        );
+        let mut session = create_session(&dir, "texture.png");
+        evaluate(&mut session, &pipeline);
+        assert!(matches!(session.get_result("inverted"), Some(Err(NodeError::Blocked { missing: Some(_), .. }))));
+        assert!(matches!(session.get_result("both"), Some(Err(NodeError::Blocked { missing: None, .. }))));
+        assert!(matches!(session.get_result("caught"), Some(Ok(_))));
+        assert!(matches!(session.get_result("not_caught"), Some(Err(_))));
     }
 
     #[test]

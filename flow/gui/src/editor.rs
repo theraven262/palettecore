@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, Sense, SliderClamping, Vec2};
 use palettecore::color_palette::{PaletteMapping, ScaleFactor};
 use pal_flow::pipeline::{
     Amount, Direction, DitherPattern, Falloff, Input, Kind, MapSource, MathOp, MirrorAxis, Num, NumberValue, Op,
-    PaintKind, RoundMode, SizeAxis,
+    PaintKind, PathPartKind, RoundMode, SizeAxis, Txt,
 };
 
 /// What the forms offer as choices
@@ -19,6 +19,8 @@ pub struct Choices<'a> {
     pub masks: Vec<&'a str>,
     /// Nodes producing numbers, other than the edited node
     pub numbers: Vec<&'a str>,
+    /// Nodes producing text, other than the edited node
+    pub texts: Vec<&'a str>,
     /// Range names of the palette
     pub ranges: Vec<String>,
     /// Palette colors by index
@@ -27,6 +29,18 @@ pub struct Choices<'a> {
     pub base_dir: &'a Path,
     /// Declared parameters
     pub params: Vec<String>,
+}
+
+impl Choices<'_> {
+    /// The nodes producing `kind`
+    fn get_nodes(&self, kind: Kind) -> &[&str] {
+        match kind {
+            Kind::Image => &self.images,
+            Kind::Mask => &self.masks,
+            Kind::Number => &self.numbers,
+            Kind::Text => &self.texts,
+        }
+    }
 }
 
 pub fn edit_op(ui: &mut egui::Ui, op: &mut Op, choices: &Choices) -> bool {
@@ -52,13 +66,7 @@ pub fn edit_op_rows(ui: &mut egui::Ui, op: &mut Op, choices: &Choices, only: Opt
                 ui.end_row();
             };
             match op {
-                Op::Input { kind } => row(ui, "kind", &mut |ui| {
-                    ui.horizontal(|ui| {
-                        let image = ui.selectable_value(kind, Kind::Image, "image").changed();
-                        ui.selectable_value(kind, Kind::Mask, "mask").changed() | image
-                    })
-                    .inner
-                }),
+                Op::Input { kind } => row(ui, "kind", &mut |ui| edit_kind(ui, kind)),
                 // Its settings have a section of their own; number inputs
                 // take values here
                 Op::Group { path, inputs, shape, .. } => {
@@ -82,7 +90,7 @@ pub fn edit_op_rows(ui: &mut egui::Ui, op: &mut Op, choices: &Choices, only: Opt
                     }
                 }
                 Op::Load { path } => row(ui, "path", &mut |ui| {
-                    ui.horizontal(|ui| {
+                    edit_txt(ui, "path", path, |ui, path| {
                         let mut picked = false;
                         if ui.button("File…").clicked()
                             && let Some(file) = rfd::FileDialog::new()
@@ -95,7 +103,6 @@ pub fn edit_op_rows(ui: &mut egui::Ui, op: &mut Op, choices: &Choices, only: Opt
                         }
                         edit_path(ui, "path", path) | picked
                     })
-                    .inner
                 }),
                 Op::Paint {
                     path,
@@ -111,8 +118,12 @@ pub fn edit_op_rows(ui: &mut egui::Ui, op: &mut Op, choices: &Choices, only: Opt
                         })
                         .inner
                     });
-                    row(ui, "one layer for", &mut |ui| edit_layer_scope(ui, path, &choices.params));
-                    row(ui, "layer file", &mut |ui| edit_path(ui, "layer", path));
+                    // A path from a text node is built there, not here
+                    let written = path.get_node().is_none();
+                    row(ui, "one layer for", &mut |ui| {
+                        ui.add_enabled_ui(written, |ui| edit_layer_scope(ui, path.get_template_mut(), &choices.params)).inner
+                    });
+                    row(ui, "layer file", &mut |ui| edit_txt(ui, "layer", path, |ui, path| edit_path(ui, "layer", path)));
                     row(ui, "reference", &mut |ui| {
                         let mut node = reference.clone().unwrap_or_default();
                         let changed = edit_node(ui, "reference", &mut node, &choices.images);
@@ -132,9 +143,19 @@ pub fn edit_op_rows(ui: &mut egui::Ui, op: &mut Op, choices: &Choices, only: Opt
                 } => {
                     row(ui, "width", &mut |ui| edit_size(ui, "width", width, &choices.numbers));
                     row(ui, "height", &mut |ui| edit_size(ui, "height", height, &choices.numbers));
-                    row(ui, "index", &mut |ui| {
-                        edit_num(ui, "index", index, &choices.numbers, 0, |ui, index| edit_index(ui, index, &choices.colors))
+                    row(ui, "transparent", &mut |ui| {
+                        let mut transparent = index.is_none();
+                        let changed = ui.checkbox(&mut transparent, "").changed();
+                        if changed {
+                            *index = (!transparent).then_some(Num::Value(0));
+                        }
+                        changed
                     });
+                    if let Some(index) = index {
+                        row(ui, "index", &mut |ui| {
+                            edit_num(ui, "index", index, &choices.numbers, 0, |ui, index| edit_index(ui, index, &choices.colors))
+                        });
+                    }
                 }
                 Op::Gradient {
                     width,
@@ -342,6 +363,81 @@ pub fn edit_op_rows(ui: &mut egui::Ui, op: &mut Op, choices: &Choices, only: Opt
                         .inner
                     });
                 }
+                Op::Fallback { kind, input, otherwise } => {
+                    row(ui, "kind", &mut |ui| {
+                        let changed = edit_kind(ui, kind);
+                        // Nodes of the old kind no longer fit
+                        if changed {
+                            input.clear();
+                            otherwise.clear();
+                        }
+                        changed
+                    });
+                    let nodes = choices.get_nodes(*kind);
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, nodes));
+                    row(ui, "otherwise", &mut |ui| {
+                        let changed = edit_node(ui, "otherwise", otherwise, nodes);
+                        ui.weak("used where a file the input needs is missing");
+                        changed
+                    });
+                }
+                Op::Text { value } => row(ui, "text", &mut |ui| {
+                    let changed = edit_path(ui, "text", value);
+                    ui.weak("{name} is the value of parameter name");
+                    changed
+                }),
+                Op::Join { first, second } => {
+                    row(ui, "first", &mut |ui| edit_txt(ui, "first", first, |ui, text| edit_path(ui, "first", text)));
+                    row(ui, "second", &mut |ui| edit_txt(ui, "second", second, |ui, text| edit_path(ui, "second", text)));
+                }
+                Op::PathPart { input, part } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.texts));
+                    row(ui, "part", &mut |ui| {
+                        ui.horizontal(|ui| {
+                            let mut changed = false;
+                            for option in PathPartKind::ALL {
+                                changed |= ui.selectable_value(part, option, option.get_name()).changed();
+                            }
+                            changed
+                        })
+                        .inner
+                    });
+                }
+                Op::Slice { input, start, end } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.texts));
+                    row(ui, "start", &mut |ui| {
+                        let changed = edit_whole(ui, "start", start, &choices.numbers);
+                        ui.weak("characters; negative counts from the end");
+                        changed
+                    });
+                    row(ui, "end", &mut |ui| {
+                        let mut to_end = end.is_none();
+                        let toggled = ui.checkbox(&mut to_end, "to the end").changed();
+                        if toggled {
+                            *end = (!to_end).then_some(Num::Value(-1));
+                        }
+                        match end {
+                            Some(end) => edit_whole(ui, "end", end, &choices.numbers) | toggled,
+                            None => toggled,
+                        }
+                    });
+                }
+                Op::Split { input, separator, index } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.texts));
+                    row(ui, "separator", &mut |ui| {
+                        edit_txt(ui, "separator", separator, |ui, text| edit_path(ui, "separator", text))
+                    });
+                    row(ui, "index", &mut |ui| {
+                        let changed = edit_whole(ui, "index", index, &choices.numbers);
+                        ui.weak("0 is the first piece, -1 the last");
+                        changed
+                    });
+                }
+                Op::Replace { input, from, to } => {
+                    row(ui, "input", &mut |ui| edit_node(ui, "input", input, &choices.texts));
+                    row(ui, "from", &mut |ui| edit_txt(ui, "from", from, |ui, text| edit_path(ui, "from", text)));
+                    row(ui, "to", &mut |ui| edit_txt(ui, "to", to, |ui, text| edit_path(ui, "to", text)));
+                }
             }
         });
     (changed, shown)
@@ -455,6 +551,47 @@ fn edit_num<T: NumberValue>(
             }
         })
         .inner
+    })
+    .inner
+}
+
+/// A text setting's template, edited by `edit_template`; while a text node
+/// is connected to its port, the node instead, with × to disconnect it and
+/// return to the template
+fn edit_txt(ui: &mut egui::Ui, id: &str, text: &mut Txt, edit_template: impl FnOnce(&mut egui::Ui, &mut String) -> bool) -> bool {
+    ui.push_id(id, |ui| {
+        ui.horizontal(|ui| match text.get_node() {
+            None => edit_template(ui, text.get_template_mut()),
+            Some(node) => {
+                ui.label(format!("← {node}"));
+                let disconnect = ui
+                    .small_button("×")
+                    .on_hover_text("disconnect the text node and use the written text again")
+                    .clicked();
+                if disconnect {
+                    text.clear();
+                }
+                disconnect
+            }
+        })
+        .inner
+    })
+    .inner
+}
+
+/// What a node gives: an image, a mask, a number or a text
+fn edit_kind(ui: &mut egui::Ui, kind: &mut Kind) -> bool {
+    ui.horizontal(|ui| {
+        let mut changed = false;
+        for (option, label) in [
+            (Kind::Image, "image"),
+            (Kind::Mask, "mask"),
+            (Kind::Number, "number"),
+            (Kind::Text, "text"),
+        ] {
+            changed |= ui.selectable_value(kind, option, label).changed();
+        }
+        changed
     })
     .inner
 }
