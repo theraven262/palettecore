@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use palettecore::palette_edit::{Operation, Setting, Step};
 use eframe::egui;
-use palettecore_widgets::edit_oklch_rgb8;
+use palettecore_widgets::{edit_hue, edit_oklch_rgb8};
 
 use crate::app::ERROR_COLOR;
 use crate::model::{Model, Tool};
@@ -107,21 +107,30 @@ fn show_settings(ui: &mut egui::Ui, model: &mut Model, position: usize) {
         let ranges = (&names[..], default_range.as_str());
         match &mut step.operation {
             Operation::Lightness { add } => {
-                edit_setting(ui, "Add", add, ranges, -50f32..=50f32);
+                edit_setting(ui, "Add", add, ranges, &create_slider(-50f32..=50f32));
             }
             Operation::Hue { rotate, keep_lightness } => {
-                edit_setting(ui, "Degrees", rotate, ranges, -180f32..=180f32);
+                edit_setting(ui, "Degrees", rotate, ranges, &create_slider(-180f32..=180f32));
+                edit_keep_lightness(ui, keep_lightness);
+            }
+            Operation::SetHue { hue, keep_lightness } => {
+                edit_setting(ui, "Hue", hue, ranges, &|ui, hue| {
+                    edit_hue(ui, hue);
+                });
+                ui.label("");
+                ui.weak("along a range the hue turns the way the numbers go: 350 to 370 crosses red");
+                ui.end_row();
                 edit_keep_lightness(ui, keep_lightness);
             }
             Operation::Chroma { scale, keep_lightness } => {
-                edit_setting(ui, "Scale", scale, ranges, 0f32..=3f32);
+                edit_setting(ui, "Scale", scale, ranges, &create_slider(0f32..=3f32));
                 edit_keep_lightness(ui, keep_lightness);
             }
             Operation::Tint { color, amount, keep_lightness } => {
                 ui.label("Color");
                 ui.vertical(|ui| edit_oklch_rgb8(ui, egui::Id::unique(("tint color", position)), color));
                 ui.end_row();
-                edit_setting(ui, "Amount", amount, ranges, 0f32..=1f32);
+                edit_setting(ui, "Amount", amount, ranges, &create_slider(0f32..=1f32));
                 edit_keep_lightness(ui, keep_lightness);
             }
             Operation::Replace { colors } => {
@@ -167,13 +176,21 @@ fn edit_keep_lightness(ui: &mut egui::Ui, keep_lightness: &mut bool) {
     ui.end_row();
 }
 
-/// A setting as a constant, or as values from start to end along a range
+/// A slider over `span` that also takes typed values outside it
+fn create_slider(span: RangeInclusive<f32>) -> impl Fn(&mut egui::Ui, &mut f32) {
+    move |ui, value| {
+        ui.add(egui::Slider::new(value, span.clone()).clamping(egui::SliderClamping::Never));
+    }
+}
+
+/// A setting as a constant, or as values from start to end along a range,
+/// each edited by `edit_value`
 fn edit_setting(
     ui: &mut egui::Ui,
     label: &str,
     setting: &mut Setting,
     (names, default_range): (&[String], &str),
-    span: RangeInclusive<f32>,
+    edit_value: &dyn Fn(&mut egui::Ui, &mut f32),
 ) {
     ui.label(label);
     ui.horizontal(|ui| {
@@ -197,7 +214,7 @@ fn edit_setting(
     match setting {
         Setting::Constant(value) => {
             ui.label("");
-            ui.add(egui::Slider::new(value, span).clamping(egui::SliderClamping::Never));
+            edit_value(ui, value);
             ui.end_row();
         }
         Setting::Along { range, start, end } => {
@@ -211,10 +228,10 @@ fn edit_setting(
                 });
             ui.end_row();
             ui.label("  darkest");
-            ui.add(egui::Slider::new(start, span.clone()).clamping(egui::SliderClamping::Never));
+            edit_value(ui, start);
             ui.end_row();
             ui.label("  lightest");
-            ui.add(egui::Slider::new(end, span).clamping(egui::SliderClamping::Never));
+            edit_value(ui, end);
             ui.end_row();
         }
     }

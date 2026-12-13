@@ -64,6 +64,14 @@ pub enum Operation {
         #[serde(default = "get_true", skip_serializing_if = "is_true")]
         keep_lightness: bool,
     },
+    /// Sets the Oklch hue, in degrees; along a range the hue turns from
+    /// start to end the way the numbers go, so 350 to 370 passes red and
+    /// 350 to 10 every other hue. Grays have no hue and stay gray
+    SetHue {
+        hue: Setting,
+        #[serde(default = "get_true", skip_serializing_if = "is_true")]
+        keep_lightness: bool,
+    },
     /// Multiplies the Oklch chroma
     Chroma {
         scale: Setting,
@@ -86,17 +94,20 @@ impl Operation {
         match self {
             Operation::Lightness { .. } => "Lightness",
             Operation::Hue { .. } => "Hue",
+            Operation::SetHue { .. } => "Set hue",
             Operation::Chroma { .. } => "Chroma",
             Operation::Tint { .. } => "Tint",
             Operation::Replace { .. } => "Replace",
         }
     }
 
-    /// Each kind of operation with settings that change nothing
+    /// Each kind of operation, with settings that change nothing where the
+    /// operation has such settings
     pub fn create_all() -> Vec<Operation> {
         vec![
             Operation::Lightness { add: Setting::Constant(0f32) },
             Operation::Hue { rotate: Setting::Constant(0f32), keep_lightness: true },
+            Operation::SetHue { hue: Setting::Constant(30f32), keep_lightness: true },
             Operation::Chroma { scale: Setting::Constant(1f32), keep_lightness: true },
             Operation::Tint { color: [255, 255, 255], amount: Setting::Constant(0f32), keep_lightness: true },
             Operation::Replace { colors: BTreeMap::new() },
@@ -216,6 +227,14 @@ pub fn apply_steps(
                 apply_each(&colors, step, |index, color| {
                     let mut lch: Oklcha = color.inner.into_color();
                     lch.hue += rotate[index];
+                    get_fitted(color, lch, *keep_lightness)
+                })
+            }
+            Operation::SetHue { hue, keep_lightness } => {
+                let hue = get_setting(hue);
+                apply_each(&colors, step, |index, color| {
+                    let mut lch: Oklcha = color.inner.into_color();
+                    lch.hue = hue[index].into();
                     get_fitted(color, lch, *keep_lightness)
                 })
             }
@@ -439,6 +458,29 @@ mod tests {
         let difference = result[0].get_perceived_lightness() - colors[0].get_perceived_lightness();
         assert!(difference.abs() < 0.5, "{difference}");
         assert_ne!(result[0].get_rgba8(), colors[0].get_rgba8());
+    }
+
+    #[test]
+    fn set_hue_turns_the_way_the_numbers_go() {
+        let colors: Vec<ConvertibleColor> =
+            [[110, 40, 40], [160, 70, 60], [210, 110, 100], [240, 200, 200]].iter().map(|rgb| get_color(*rgb)).collect();
+        let get_middle_hue = |start: f32, end: f32| {
+            let hue = Setting::Along { range: "Gray".to_string(), start, end };
+            let step = get_step(Operation::SetHue { hue, keep_lightness: false }, &[(1, 1f32)]);
+            let (result, problems) = apply_steps(&colors, &get_definitions(), &[step]);
+            assert!(problems.is_empty());
+            let lch: Oklcha = result[1].inner.into_color();
+            lch.hue.into_positive_degrees()
+        };
+        // Halfway from 350 to 370 is 360, red; from 350 to 10, 180
+        let through_red = get_middle_hue(350f32, 370f32);
+        assert!(through_red < 2f32 || through_red > 358f32, "{through_red}");
+        assert!((get_middle_hue(350f32, 10f32) - 180f32).abs() < 2f32);
+        // Grays have no hue to set
+        let gray = vec![get_color([128, 128, 128])];
+        let step = get_step(Operation::SetHue { hue: Setting::Constant(250f32), keep_lightness: true }, &[(0, 1f32)]);
+        let (result, _) = apply_steps(&gray, &[], &[step]);
+        assert_eq!(result[0].get_rgba8(), [128, 128, 128, 255]);
     }
 
     #[test]

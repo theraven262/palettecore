@@ -964,6 +964,7 @@ fn rename_along(operation: &mut Operation, old: &str, new: &str) {
     let settings: Vec<&mut Setting> = match operation {
         Operation::Lightness { add } => vec![add],
         Operation::Hue { rotate, .. } => vec![rotate],
+        Operation::SetHue { hue, .. } => vec![hue],
         Operation::Chroma { scale, .. } => vec![scale],
         Operation::Tint { amount, .. } => vec![amount],
         Operation::Replace { .. } => vec![],

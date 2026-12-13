@@ -123,6 +123,41 @@ pub fn edit_oklch_rgb8(ui: &mut egui::Ui, id: Id, rgb: &mut [u8; 3]) -> bool {
     [red, green, blue] != *rgb
 }
 
+/// Lightness and chroma of the colors a hue strip shows, which every hue
+/// has inside sRGB
+const HUE_STRIP_COLOR: OklchColor = OklchColor { l: 0.72, c: 0.11, h: 0f32 };
+
+/// An Oklch hue in degrees: a strip of the hues to click or drag on, and the
+/// number. The number may go past 360 or below 0, where it says which way
+/// a hue changing between two values turns; a hue picked on the strip
+/// stays in the turn the value was in. True when the hue changed
+pub fn edit_hue(ui: &mut egui::Ui, hue: &mut f32) -> bool {
+    let before = *hue;
+    ui.horizontal(|ui| {
+        let (rect, response) = ui.allocate_exact_size(STRIP_SIZE, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let step = rect.width() / STRIP_STEPS as f32;
+        for position in 0..STRIP_STEPS {
+            let at = 360f32 * (position as f32 + 0.5f32) / STRIP_STEPS as f32;
+            let left = rect.left() + position as f32 * step;
+            let cell = Rect::from_x_y_ranges(left..=left + step + 0.5f32, rect.y_range());
+            painter.rect_filled(cell, 0f32, get_oklch_color32(OklchColor { h: at, ..HUE_STRIP_COLOR }));
+        }
+        painter.rect_stroke(rect, 1f32, Stroke::new(1f32, Color32::from_gray(70)), egui::StrokeKind::Inside);
+        let turn = (*hue / 360f32).floor() * 360f32;
+        let x = rect.left() + (*hue - turn) / 360f32 * rect.width();
+        let marker = Rect::from_center_size(egui::pos2(x, rect.center().y), Vec2::new(4f32, rect.height() + 2f32));
+        ui.painter().rect_stroke(marker, 1f32, Stroke::new(1.5f32, Color32::WHITE), egui::StrokeKind::Outside);
+        if (response.dragged() || response.clicked())
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            *hue = turn + ((pointer.x - rect.left()) / rect.width()).clamp(0f32, 1f32) * 360f32;
+        }
+        ui.add(DragValue::new(hue).speed(0.5).fixed_decimals(1).suffix("°"));
+    });
+    *hue != before
+}
+
 /// A strip of what `channel` alone would give, painted only inside sRGB,
 /// with a marker at the value, and the value as a number with a fixed
 /// count of decimals, so its width never changes
@@ -167,6 +202,13 @@ fn edit_channel(ui: &mut egui::Ui, label: &str, color: &mut OklchColor, channel:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hue_of_the_hue_strip_is_inside_srgb() {
+        for degrees in 0..360 {
+            assert!(is_in_gamut(OklchColor { h: degrees as f32, ..HUE_STRIP_COLOR }), "{degrees}");
+        }
+    }
 
     #[test]
     fn values_outside_srgb_snap_along_their_channel_only() {
